@@ -50,20 +50,21 @@ class FrameConverter(private val pool: BitmapPool, private val maxSide: Int = 38
 
             val out = pool.acquire(outW, outH, Bitmap.Config.ARGB_8888)
             // Point order must be: rotate → translate → mirror (in upright
-            // space) → scale. Matrix pre-concatenation yields
-            // M = Scale · Mirror · Translate · Rotate.
+            // space) → scale. Android Matrix semantics: preX = new op applied
+            // FIRST to points (M' = M * op), postX = applied LAST (M' = op * M)
+            // — verified empirically on-device in FrameConverterDeviceTest.
             // The translate is essential: preRotate turns about the origin, so
             // a 90/180/270-rotated bitmap lands at negative coordinates and
             // would draw completely OFF the upright canvas (blank frames).
             matrix.reset()
             matrix.preRotate(rotationDegrees.toFloat())
             when (rotationDegrees) {
-                90 -> matrix.preTranslate(uprightW.toFloat(), 0f)
-                180 -> matrix.preTranslate(uprightW.toFloat(), uprightH.toFloat())
-                270 -> matrix.preTranslate(0f, uprightH.toFloat())
+                90 -> matrix.postTranslate(uprightW.toFloat(), 0f)
+                180 -> matrix.postTranslate(uprightW.toFloat(), uprightH.toFloat())
+                270 -> matrix.postTranslate(0f, uprightH.toFloat())
             }
-            if (mirrored) matrix.preScale(-1f, 1f, uprightW / 2f, 0f)
-            matrix.preScale(scale, scale)
+            if (mirrored) matrix.postScale(-1f, 1f, uprightW / 2f, 0f)
+            matrix.postScale(scale, scale)
             val canvas = Canvas(out)
             canvas.drawBitmap(raw, matrix, paint)
 

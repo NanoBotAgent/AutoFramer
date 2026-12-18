@@ -51,7 +51,7 @@ class BitmapPoolDeviceTest {
         val a = pool.acquire(64, 64)
         val b = pool.acquire(64, 32)
         assertNotSame(a, b)
-        assertEquals(64, b.height)
+        assertEquals(32, b.height, "requested size must be honored")
         pool.release(a); pool.release(b)
         pool.shutdown()
     }
@@ -96,13 +96,16 @@ class BitmapPoolDeviceTest {
     @Test
     fun trimFreesOnlyIdleBitmaps() {
         val pool = BitmapPool()
-        val idle = pool.acquire(64, 64)
-        pool.release(idle)
-        val inUse = pool.acquire(64, 64)
+        // Acquire two DISTINCT instances first, then release one — otherwise
+        // the second acquire reuses the pooled first instance.
+        val first = pool.acquire(64, 64)
+        val second = pool.acquire(64, 64)
+        assertNotSame(first, second)
+        pool.release(first) // first is now idle in the pool
         pool.trim()
-        assertTrue(idle.isRecycled, "trim must recycle idle bitmaps")
-        assertFalse(inUse.isRecycled, "trim must never touch in-use bitmaps")
-        pool.release(inUse)
+        assertTrue(first.isRecycled, "trim must recycle idle bitmaps")
+        assertTrue(!second.isRecycled, "trim must never touch in-use bitmaps")
+        pool.release(second)
         pool.shutdown()
     }
 

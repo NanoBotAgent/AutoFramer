@@ -53,18 +53,23 @@ class ThrottledAnalyzerDeviceTest {
     }
 
     @Test
-    fun busyAnalyzerBlocksEvenWithZeroInterval() {
+    fun busyGateBlocksWhileAnotherThreadInfers() {
+        // analyzeIfAllowed always ends its own slot (try/finally), so busy
+        // backpressure only matters for a concurrently-running inference.
+        // Simulate that by claiming the slot manually first.
         val inner = CountingAnalyzer()
         val throttled = ThrottledFrameAnalyzer(inner, minIntervalMs = 0L)
         val f1 = frame()
-        assertTrue(throttled.analyzeIfAllowed(f1) != null)
+        assertTrue(throttled.analyzeIfAllowed(f1) != null, "free gate must run the frame")
+        f1.bitmap.recycle()
         val f2 = frame()
-        assertNull(throttled.analyzeIfAllowed(f2), "previous inference still marked busy")
+        assertTrue(throttled.policy.tryBegin(), "simulate an in-flight inference elsewhere")
+        assertNull(throttled.analyzeIfAllowed(f2), "busy gate must drop the frame")
+        assertEquals(1, inner.calls, "dropped frames must never reach the analyzer")
         throttled.policy.end()
         val f3 = frame()
-        assertTrue(throttled.analyzeIfAllowed(f3) != null)
-        assertEquals(2, inner.calls)
-        f1.bitmap.recycle(); f2.bitmap.recycle(); f3.bitmap.recycle()
+        assertTrue(throttled.analyzeIfAllowed(f3) != null, "gate reopens once the slot frees")
+        f2.bitmap.recycle(); f3.bitmap.recycle()
     }
 
     @Test
