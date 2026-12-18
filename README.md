@@ -11,8 +11,9 @@ network calls, no paid SDKs.
 
 ## Verified status
 
-Everything below was **actually executed** on Linux (JDK 21, Gradle 8.9,
-Android SDK 34, AGP 8.5.2):
+Everything below was **actually executed** — locally on Linux (JDK 21, Gradle
+8.9, Android SDK 34, AGP 8.5.2) and, since CI was added, on GitHub Actions
+runners (which TEST_REPORT §8 documents run by run):
 
 | Check | Result |
 | --- | --- |
@@ -21,7 +22,7 @@ Android SDK 34, AGP 8.5.2):
 | `./gradlew :app:assembleDebug` | **BUILD SUCCESSFUL** → `app-debug.apk` |
 | `./gradlew :app:assembleDebugAndroidTest` | **BUILD SUCCESSFUL** (instrumented tests compile) |
 | `./gradlew :app:lintDebug :grading:lintDebug :vision:lintDebug :camera:lintDebug` | **0 errors** |
-| `./gradlew :app:connectedDebugAndroidTest` | **NOT RUN** — a full official-headless-emulator attempt was made (software emulation, no `/dev/kvm`): the guest kernel boots and reaches `sys.boot_completed`, but the API 26 AOSP image wedges post-boot under forced TCG (see `TEST_REPORT.md` §7). Run on a device or KVM CI. |
+| `:app:connectedDebugAndroidTest` | **10/10 pass on GitHub Actions CI** — official Android emulator (API 30 AOSP ATD, KVM). The first real run caught two genuine bugs (a `getPixels`/`setPixels` row-overflow in the CPU export path and an install-flag assumption in the permissions test); both fixed in `13cea3a`, full run history in `TEST_REPORT.md` §8. |
 
 Full details, exact commands, and the honest gap list: **[TEST_REPORT.md](TEST_REPORT.md)**.
 
@@ -67,8 +68,17 @@ automatically re-commits a restored binary if one ever goes missing.
 
 The `instrumented` job is the same battery that could not run in the original
 verification sandbox (no `/dev/kvm` — see `TEST_REPORT.md` §7); on GitHub's
-KVM runners it executes for real. If it fails there, that is a genuine test
-failure, not a skipped run.
+KVM runners it executes for real. Its first-ever run (CI #1) caught two genuine
+bugs — a `getPixels`/`setPixels` row-overflow in the CPU export path and an
+install-flag assumption in the permissions test — both fixed in commit
+`13cea3a`; since CI run #2 the job is **green 10/10** (full history in
+`TEST_REPORT.md` §8). Every push to `main` also publishes the APK as a release
+(`v1.0.0-build.N`, with SHA-256), e.g.
+[v1.0.0-build.2](https://github.com/NanoBotAgent/AutoFramer/releases/tag/v1.0.0-build.2).
+
+`TEST_REPORT.md` §7 remains as the honest record of how far the sandbox's
+software-only emulator got (kernel boot, `sys.boot_completed`) and exactly why
+it stopped; the CI job is the closure of that gap.
 
 ## Test
 

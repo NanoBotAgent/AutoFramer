@@ -108,7 +108,7 @@ Lint issues found and fixed (each was a real code issue, not a suppression):
 "newer androidx version available" (versions deliberately pinned to a tested
 compatible set).
 
-## 4. Instrumented tests (`connectedDebugAndroidTest`) — **NOT RUN**
+## 4. Instrumented tests (`connectedDebugAndroidTest`) — not runnable in this sandbox; **10/10 PASSED on GitHub Actions CI (see §8)**
 
 The sandbox has no emulator or device:
 
@@ -257,7 +257,8 @@ $ ANDROID_I_WANT_MY_TCG=yes $ANDROID_HOME/emulator/emulator -avd atd26 \
 $ ./gradlew :app:connectedDebugAndroidTest
 ```
 
-**Status: instrumented tests remain NOT RUN — not marked passing.** Every
+**Status at the time of §7: instrumented tests were still NOT RUN — not marked
+passing. Closed later on GitHub Actions CI with KVM: see §8.** Every
 other claim in this report is backed by real executed commands. On any real
 device or CI runner with KVM:
 
@@ -265,3 +266,84 @@ device or CI runner with KVM:
 adb install -g app/build/outputs/apk/debug/app-debug.apk
 ./gradlew :app:connectedDebugAndroidTest
 ```
+
+## 8. GitHub Actions CI — instrumented tests now RUN for real (2026-12-18)
+
+The §7 gap was closed with real CI infrastructure (commit `2528df2`), on
+GitHub's `ubuntu-latest` runners, which provide `/dev/kvm`. Two workflows:
+
+- **`.github/workflows/ci.yml`** — `test` (all JVM unit tests + Android Lint on
+  all modules), `instrumented` (`:app:connectedDebugAndroidTest` on the
+  **official Android emulator**, API 30 AOSP ATD image, KVM-accelerated,
+  SwiftShader GPU, via `reactivecircus/android-emulator-runner`), `release`
+  (builds `AutoFramer-debug.apk` + SHA-256 and publishes it as a GitHub
+  Release `v1.0.0-build.N` on every push to `main`).
+- **`.github/workflows/restore-binaries.yml`** — verifies the three committed
+  binary assets (gradle-wrapper.jar + both TFLite models) by SHA-256 on every
+  change and re-commits them from upstream if ever missing
+  (`scripts/restore-binaries.sh` — the same verified digests as §6).
+
+### CI run #1 (commit `2528df2`) — first real instrumented execution ever
+
+| Job | Result |
+| --- | --- |
+| Unit tests + lint (all modules) | **PASS** |
+| Instrumented tests (official emulator, API 30 ATD) | **FAIL — 8/10** |
+| Build APK + publish GitHub Release | **PASS** → `v1.0.0-build.1` |
+
+Two genuine failures, both with actionable root causes read from the JUnit XML
+in the `instrumented-reports` artifact:
+
+1. `StyleRenderTest.everyLookChangesTheImageAndCleanIsMostNeutral` —
+   `java.lang.ArrayIndexOutOfBoundsException` at `FullResolutionExporter.grade`
+   → **a real production bug on the CPU export path**:
+   `Bitmap.getPixels(row, 0, w, 0, y, w, h)` (and the matching `setPixels`)
+   passed `h` — the total row count — where the API expects the per-call row
+   count `1`; reading/writing `h` rows starting at `y` overflows the bitmap on
+   every row. The JVM unit battery could not catch this
+   (`android.graphics.Bitmap` is not constructible on the plain JVM and the
+   project deliberately avoids Robolectric) — precisely the class of bug the
+   instrumented net exists for. Fixed to `…, w, 1)` (commit `13cea3a`).
+2. `PermissionsFlowTest.cameraPermissionIsGrantedForTheApp` — the test assumed
+   `adb install -g` (auto-grant) and only asserted the permission; CI installs
+   without `-g`. The test now grants CAMERA itself via
+   `UiAutomation.executeShellCommand("pm grant …")` with stream drain + a 5 s
+   poll, using no new dependencies (commit `13cea3a`).
+
+### CI run #2 (commit `13cea3a`) — full battery green
+
+| Job | Result |
+| --- | --- |
+| Unit tests + lint (all modules) | **PASS** |
+| Instrumented tests (official emulator, API 30 ATD) | **PASS — 10/10** |
+| Build APK + publish GitHub Release | **PASS** → `v1.0.0-build.2` |
+
+Per-test ledger (JUnit XML from the run #2 `instrumented-reports` artifact):
+
+| Suite | Test | Result |
+| --- | --- | --- |
+| `CropOverlayAlignmentTest` | centered9x16CropMapsToExactViewfinderBand | pass |
+| `CropOverlayAlignmentTest` | portrait4x3FrameIn9x16ViewShowsCenterBand | pass |
+| `CropOverlayAlignmentTest` | frontCameraMirrorAlignsBoxWithPreview | pass |
+| `PermissionsFlowTest` | cameraPermissionIsGrantedForTheApp | pass |
+| `PermissionsFlowTest` | foregroundStartDoesNotCrashWithoutCameraHardware | pass |
+| `RotationLeakTest` | simulateRotationChurnDoesNotGrowUnbounded | pass |
+| `RotationLeakTest` | instrumentedEnvironmentSane | pass |
+| `RotationLeakTest` | poolReleasesEverythingAfterShutdown | pass |
+| `StyleRenderTest` | agslMatchesCpuToneMappingWithinTolerance | pass |
+| `StyleRenderTest` | everyLookChangesTheImageAndCleanIsMostNeutral | pass |
+
+Evidence: CI run #1 `https://github.com/NanoBotAgent/AutoFramer/actions/runs/50363084479`
+(failure, documented above), CI run #2
+`https://github.com/NanoBotAgent/AutoFramer/actions/runs/50364923802` (green);
+release `https://github.com/NanoBotAgent/AutoFramer/releases/tag/v1.0.0-build.2`
+(APK + SHA-256 assets).
+
+### Remaining honest gaps after §8
+
+- **AGSL GPU path (API 33+)**: the CI emulator is API 30, so the instrumented
+  style test exercises the CPU/ColorMatrix fallback there; the AGSL
+  `RuntimeShader` path itself still needs an API 33+ device.
+- **Physical-camera zoom probing**: the emulator's virtual camera satisfies
+  the alignment suites, but `CONTROL_ZOOM_RATIO_RANGE` behaviour of real
+  sensors (focal-length fallback) remains device-only.
