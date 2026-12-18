@@ -43,7 +43,7 @@ object FullResolutionExporter {
         val total = h
 
         for (y in 0 until h) {
-            source.getPixels(row, 0, w, 0, y, w, h)
+            source.getPixels(row, 0, w, 0, y, w, 1)
             for (x in 0 until w) {
                 val p = row[x]
                 val a = p ushr 24 and 0xFF
@@ -64,7 +64,7 @@ object FullResolutionExporter {
             }
             // Light unsharp mask horizontally (editorial crispness), cheap 1D pass.
             if (sharpening > 0f) sharpenRow(outRow, sharpening)
-            out.setPixels(outRow, 0, w, 0, y, w, h)
+            out.setPixels(outRow, 0, w, 0, y, w, 1)
             if (y % 64 == 0) onProgress(Progress(y, total))
         }
         onProgress(Progress(total, total))
