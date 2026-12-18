@@ -1,5 +1,7 @@
 # AutoFramer
 
+[![CI](https://github.com/NanoBotAgent/AutoFramer/actions/workflows/ci.yml/badge.svg)](https://github.com/NanoBotAgent/AutoFramer/actions/workflows/ci.yml)
+
 **A free, offline, Android-first auto-framing camera app.** AutoFramer watches
 the wide viewfinder for the strongest sub-picture (faces, people, salient
 objects — fully on-device), locks a yellow crop box onto it, zooms/captures to
@@ -37,27 +39,43 @@ adb install -g app/build/outputs/apk/debug/app-debug.apk
 ./gradlew :app:assembleRelease
 ```
 
-The MediaPipe model files (`efficientdet_lite0.tflite`, 13.8 MB + BlazeFace,
-230 KB) are committed under `app/src/main/assets/` — they are free
-(Apache-2.0) Google models and the app runs fully on-device with them. If the
-files are missing the app degrades gracefully to segment-only framing and
-never crashes (verified by design tests).
+The three binary assets — `gradle/wrapper/gradle-wrapper.jar` (Gradle v8.9.0)
+and the two MediaPipe models (`efficientdet_lite0.tflite`, 13.8 MB + BlazeFace,
+230 KB, free Apache-2.0 Google models) — are **committed to this repository
+byte-exact** (git blob SHAs verified against the locally built artifacts). A
+fresh clone needs no downloads. If a binary is ever missing or corrupted, one
+command restores and digest-verifies it:
 
-> **GitHub API mirror note.** This repository was committed through the
-> GitHub Contents API, which cannot carry binary payloads, so
-> `gradle/wrapper/gradle-wrapper.jar` and the two `app/src/main/assets/*.tflite`
-> files are absent here (the source zip and locally built copies contain
-> them byte-for-byte). Restore both with one command each — URLs and
-> SHA-256 digests in the scripts were verified against the shipped artifacts:
->
-> ```bash
-> ./scripts/bootstrap-wrapper.sh   # restores gradle-wrapper.jar (Gradle v8.9.0)
-> ./scripts/fetch_models.sh        # restores EfficientDet-Lite0 + BlazeFace
-> ```
+```bash
+./scripts/restore-binaries.sh
+```
+
+CI runs the same check on every build, and
+[.github/workflows/restore-binaries.yml](.github/workflows/restore-binaries.yml)
+automatically re-commits a restored binary if one ever goes missing.
+
+## Continuous integration
+
+[.github/workflows/ci.yml](.github/workflows/ci.yml) runs on every push to
+`main` and every pull request:
+
+| Job | What it does |
+| --- | --- |
+| `test` | Every JVM unit test (`:core`, `:core-testing`, plus `testDebugUnitTest` of every Android module) and Android Lint on all modules |
+| `instrumented` | `:app:connectedDebugAndroidTest` on the **official Android emulator** (API 30 AOSP ATD image, KVM-accelerated): permissions flow, crop-overlay alignment, style render, rotation leak |
+| `release` | Builds `AutoFramer-debug.apk`, uploads it as a workflow artifact, and publishes it as a GitHub Release (`v1.0.0-build.N`) with a SHA-256 checksum |
+
+The `instrumented` job is the same battery that could not run in the original
+verification sandbox (no `/dev/kvm` — see `TEST_REPORT.md` §7); on GitHub's
+KVM runners it executes for real. If it fails there, that is a genuine test
+failure, not a skipped run.
 
 ## Test
 
 ```bash
+# One-stop: verify/restore the three binary assets (SHA-256 checked)
+./scripts/restore-binaries.sh
+
 # Pure JVM unit tests (crop math, rotation/mirror transforms, min-span clamps,
 # LUT parsing + trilinear sampler, pool eviction invariants, preset
 # serialization, throttle/backpressure, state machine, lens fallback)

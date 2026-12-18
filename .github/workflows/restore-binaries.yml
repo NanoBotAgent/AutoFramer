@@ -1,0 +1,44 @@
+name: Restore binary assets
+
+# The three binary assets (gradle-wrapper.jar + two TFLite models) are committed
+# to this repository byte-exact. This workflow is the guard: it verifies their
+# SHA-256 digests on every change to them, and if a binary is ever missing it is
+# re-downloaded from upstream (digest-checked) and committed back, so the repo
+# can never silently lose a binary again.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - 'gradle/wrapper/gradle-wrapper.jar'
+      - 'app/src/main/assets/efficientdet_lite0.tflite'
+      - 'app/src/main/assets/face_detection_short_range.tflite'
+      - 'scripts/restore-binaries.sh'
+      - '.github/workflows/restore-binaries.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  verify-and-restore:
+    name: Verify SHA-256 / restore if missing
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify (and restore if missing) binary assets
+        run: bash scripts/restore-binaries.sh
+
+      - name: Commit restored assets if they were missing
+        run: |
+          if [ -n "$(git status --porcelain -- gradle/wrapper app/src/main/assets)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add gradle/wrapper/gradle-wrapper.jar app/src/main/assets
+            git commit -m "Restore missing binary assets (SHA-256 verified) [skip ci]"
+            git push
+          else
+            echo "All binary assets present and verified - nothing to commit."
+          fi
