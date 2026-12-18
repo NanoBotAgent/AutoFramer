@@ -84,6 +84,7 @@ object FullResolutionExporter {
         }
 
     private fun sharpenRow(row: IntArray, strength: Float) {
+        if (row.size < 2) return // a 1-px row has no neighbors to sharpen against
         val amount = strength * 0.6f
         var prev = row[0]
         for (x in 1 until row.size - 1) {

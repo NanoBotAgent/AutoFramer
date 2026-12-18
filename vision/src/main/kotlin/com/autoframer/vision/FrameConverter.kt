@@ -49,10 +49,19 @@ class FrameConverter(private val pool: BitmapPool, private val maxSide: Int = 38
             val outH = (uprightH * scale).toInt().coerceAtLeast(1)
 
             val out = pool.acquire(outW, outH, Bitmap.Config.ARGB_8888)
-            // Point order must be: rotate → mirror (in upright space) → scale.
-            // Matrix pre-concatenation yields M = Scale · Mirror · Rotate.
+            // Point order must be: rotate → translate → mirror (in upright
+            // space) → scale. Matrix pre-concatenation yields
+            // M = Scale · Mirror · Translate · Rotate.
+            // The translate is essential: preRotate turns about the origin, so
+            // a 90/180/270-rotated bitmap lands at negative coordinates and
+            // would draw completely OFF the upright canvas (blank frames).
             matrix.reset()
             matrix.preRotate(rotationDegrees.toFloat())
+            when (rotationDegrees) {
+                90 -> matrix.preTranslate(uprightW.toFloat(), 0f)
+                180 -> matrix.preTranslate(uprightW.toFloat(), uprightH.toFloat())
+                270 -> matrix.preTranslate(0f, uprightH.toFloat())
+            }
             if (mirrored) matrix.preScale(-1f, 1f, uprightW / 2f, 0f)
             matrix.preScale(scale, scale)
             val canvas = Canvas(out)

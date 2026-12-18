@@ -3,15 +3,16 @@ package com.autoframer.app
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.autoframer.vision.BitmapPool
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
  * Rotation/teardown leak verification. The bitmap-pool invariants are asserted
- * directly here (real Bitmap objects on device); activity-rotation churn is
- * driven by the screen in manual QA plus the pool-level assertions below.
+ * directly here (real Bitmap objects on device): bounded growth under
+ * orientation churn, recycled-bitmap safety, held-frame accounting, and
+ * full reclaim on shutdown.
  */
 @RunWith(AndroidJUnit4::class)
 class RotationLeakTest {
@@ -27,7 +28,7 @@ class RotationLeakTest {
         assertEquals(0, pool.inUseCount)
         pool.shutdown()
         assertEquals(0, pool.freeCount)
-        assertTrue("shutdown must recycle free bitmaps", a.isRecycled && b.isRecycled)
+        assertTrue(a.isRecycled && b.isRecycled, "shutdown must recycle free bitmaps")
     }
 
     @Test
@@ -38,7 +39,7 @@ class RotationLeakTest {
             val bmp = pool.acquire(384, 288)
             pool.release(bmp)
         }
-        assertTrue("per-key cap must bound growth: ${pool.freeCount}", pool.freeCount <= 4)
+        assertTrue(pool.freeCount <= 4, "per-key cap must bound growth: ${pool.freeCount}")
         pool.shutdown()
         assertEquals(0, pool.freeCount)
     }
@@ -46,6 +47,54 @@ class RotationLeakTest {
     @Test
     fun instrumentedEnvironmentSane() {
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
-        assertTrue(ctx != null)
+        assertTrue(ctx != null, "target context must be available")
+    }
+
+    @Test
+    fun framePipelineCyclesBoundMemoryAcrossBothOrientations() {
+        // The analysis loop alternates portrait/landscape frame sizes across
+        // rotation changes; the pool must bound both free queues.
+        val pool = BitmapPool(maxBytes = 8L * 1024 * 1024)
+        repeat(16) { i ->
+            val bmp = if (i % 2 == 0) pool.acquire(384, 288) else pool.acquire(288, 384)
+            bmp.eraseColor(0)
+            pool.release(bmp)
+        }
+        assertTrue(pool.freeCount <= 8, "both size queues must be capped: ${pool.freeCount}")
+        assertEquals(0, pool.inUseCount)
+        pool.shutdown()
+        assertEquals(0, pool.freeCount)
+    }
+
+    @Test
+    fun recycledBitmapReturnedToPoolNeverGetsServed() {
+        val pool = BitmapPool(maxBytes = 8L * 1024 * 1024)
+        val a = pool.acquire(256, 192)
+        pool.release(a)
+        a.recycle() // pathological owner
+        pool.release(a) // must not crash and must not re-pool
+        assertEquals(0, pool.freeCount, "a recycled bitmap must never re-enter the pool")
+        val b = pool.acquire(256, 192)
+        assertTrue(!b.isRecycled, "a fresh live bitmap must be served")
+        assertEquals(0, b.getPixel(0, 0), "served bitmap must be erased")
+        pool.release(b)
+        pool.shutdown()
+    }
+
+    @Test
+    fun interleaveAcquireReleaseWithHeldFramesDoesNotGrow() {
+        val pool = BitmapPool(maxBytes = 6L * 1024 * 1024)
+        val held = ArrayList<android.graphics.Bitmap>()
+        // Simulate 24 frame cycles where every 6th frame is still held (the
+        // analyzer's in-flight frame), releasing everything at the end.
+        repeat(24) {
+            val bmp = pool.acquire(384, 288)
+            if (it % 6 == 0) held.add(bmp) else pool.release(bmp)
+        }
+        assertEquals(held.size, pool.inUseCount, "held frames must stay tracked")
+        for (bmp in held) pool.release(bmp)
+        assertEquals(0, pool.inUseCount)
+        assertTrue(pool.freeCount <= 4, "per-key cap: ${pool.freeCount}")
+        pool.shutdown()
     }
 }

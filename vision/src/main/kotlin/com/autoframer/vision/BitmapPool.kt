@@ -51,9 +51,12 @@ class BitmapPool(
 
     /** Return a bitmap to the pool (contents undefined afterwards). */
     fun release(bitmap: Bitmap) {
-        if (bitmap.isRecycled) return
+        // Accounting first: even an externally recycled bitmap must stop
+        // counting against the byte budget.
         liveBytes.remove(bitmap)
         bytesAllocated = liveBytes.values.sumOf { b -> b.toLong() }
+        // A recycled bitmap is dead — never query its size or re-pool it.
+        if (bitmap.isRecycled) return
         val key = Key(bitmap.width, bitmap.height, bitmap.config)
         runCatching { pool.release(key, bitmap) }
             .onFailure { bitmap.recycle() }
