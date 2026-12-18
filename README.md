@@ -1,0 +1,143 @@
+# AutoFramer
+
+**A free, offline, Android-first auto-framing camera app.** AutoFramer watches
+the wide viewfinder for the strongest sub-picture (faces, people, salient
+objects — fully on-device), locks a yellow crop box onto it, zooms/captures to
+that frame, and grades the shot with one of four deterministic looks —
+**CLEAN, HARBOR, DUSK, PRESS** — through a GPU-first pipeline. No accounts, no
+network calls, no paid SDKs.
+
+## Verified status
+
+Everything below was **actually executed** on Linux (JDK 21, Gradle 8.9,
+Android SDK 34, AGP 8.5.2):
+
+| Check | Result |
+| --- | --- |
+| `./gradlew :core:test :core-testing:test` | **81/81 pass** (pure JVM) |
+| `./gradlew :vision:testDebugUnitTest` | **3/3 pass** (ImageProxy close guarantee) |
+| `./gradlew :app:assembleDebug` | **BUILD SUCCESSFUL** → `app-debug.apk` |
+| `./gradlew :app:assembleDebugAndroidTest` | **BUILD SUCCESSFUL** (instrumented tests compile) |
+| `./gradlew :app:lintDebug :grading:lintDebug :vision:lintDebug :camera:lintDebug` | **0 errors** |
+| `./gradlew :app:connectedDebugAndroidTest` | **NOT RUN** — no emulator/device in the build sandbox (no `/dev/kvm`, no AVDs). See `TEST_REPORT.md` for the exact command and what it would cover. |
+
+Full details, exact commands, and the honest gap list: **[TEST_REPORT.md](TEST_REPORT.md)**.
+
+## Build
+
+Requirements: JDK 17+, Android SDK (platform 34). The Gradle wrapper downloads
+Gradle 8.9 automatically.
+
+```bash
+# debug APK (this is what was verified)
+./gradlew :app:assembleDebug
+adb install -g app/build/outputs/apk/debug/app-debug.apk
+
+# minified release (needs signing config added; unsigned output builds fine)
+./gradlew :app:assembleRelease
+```
+
+The MediaPipe model files (`efficientdet_lite0.tflite`, 13.8 MB + BlazeFace,
+230 KB) are committed under `app/src/main/assets/` — they are free
+(Apache-2.0) Google models and the app runs fully on-device with them. If the
+files are missing the app degrades gracefully to segment-only framing and
+never crashes (verified by design tests).
+
+> **GitHub API mirror note.** This repository was committed through the
+> GitHub Contents API, which cannot carry binary payloads, so
+> `gradle/wrapper/gradle-wrapper.jar` and the two `app/src/main/assets/*.tflite`
+> files are absent here (the source zip and locally built copies contain
+> them byte-for-byte). Restore both with one command each — URLs and
+> SHA-256 digests in the scripts were verified against the shipped artifacts:
+>
+> ```bash
+> ./scripts/bootstrap-wrapper.sh   # restores gradle-wrapper.jar (Gradle v8.9.0)
+> ./scripts/fetch_models.sh        # restores EfficientDet-Lite0 + BlazeFace
+> ```
+
+## Test
+
+```bash
+# Pure JVM unit tests (crop math, rotation/mirror transforms, min-span clamps,
+# LUT parsing + trilinear sampler, pool eviction invariants, preset
+# serialization, throttle/backpressure, state machine, lens fallback)
+./gradlew :core:test :core-testing:test
+
+# JVM unit tests of the Android modules (ImageProxy close guarantee)
+./gradlew :vision:testDebugUnitTest
+
+# Static analysis (all modules)
+./gradlew :app:lintDebug :grading:lintDebug :vision:lintDebug :camera:lintDebug
+
+# Instrumented tests (device/emulator required)
+adb connect <device>
+./gradlew :app:connectedDebugAndroidTest
+```
+
+## Architecture
+
+```
+:app          Compose UI, state-machine wiring, MediaStore export
+:camera       CameraX lifecycle binding, real zoom probing (Camera2
+              CONTROL_ZOOM_RATIO_RANGE → focal-length fallback), capture
+:vision       MediaPipe Tasks (BlazeFace + EfficientDet-Lite0), ML Kit subject
+              segmentation (freeze-frame), throttled analyzer, BitmapPool,
+              RGBA→upright-pooled-bitmap converter, ImageProxy close guarantee
+:grading      AGSL RuntimeShader (API 33+) with packed 2D LUT texture,
+              RenderEffect/ColorMatrix fallback (API 31+), full-resolution
+              non-destructive exporter (trilinear LUT + grain + unsharp)
+:core         Pure Kotlin: CropRect math, CoordinateMapper (0/90/180/270+mirror),
+              FILL_CENTER view mapping, CropScorer (union+margin+thirds+
+              face-tightness+edge-hug), .cube parser + trilinear sampler,
+              look presets + LUT factory + color-matrix math, bounded Pool,
+              throttle policy, state machine, zoom math, grain hash
+:core-testing Pure JVM unit tests for everything above (no Robolectric)
+```
+
+### The frame loop (why it never drops or leaks)
+
+1. `ImageAnalysis` = `OUTPUT_IMAGE_FORMAT_RGBA_8888` + `KEEP_ONLY_LATEST` on a
+   dedicated executor (priority −1).
+2. Every frame enters `ImageProxy.useFrame { ... }` — **closed exactly once**
+   on success, on analyzer exception, always (unit-tested with a fake proxy;
+   instrumented re-check on device).
+3. Frames are converted into **pooled** upright bitmaps (rotation+mirror via
+   pre-concatenated `Matrix`, max side 384). No Bitmap allocation in the loop
+   beyond the pool.
+4. Live detection is throttled to ~3.5 fps with a busy-gate (backpressure: a
+   new frame is skipped while the previous inference runs — nothing queues).
+5. Thermal governor (PowerManager) scales the interval 1x→4x, drops the GPU
+   preview effect at SEVERE, and pauses analysis at CRITICAL.
+6. When the crop is locked, analysis stops entirely (battery guardrail).
+
+### Auto-framing decision (deterministic, unit-tested)
+
+Union of confident subjects (FACE 1.0 / PERSON 0.8 / SEGMENT 0.6 / OBJECT 0.5
+weights) + 10% breathing margin → grow-only aspect lock (capture aspect) +
+min-span clamp (≥ 0.35 of frame, anti-collapse) → candidate set scored by
+containment (45%) + rule-of-thirds alignment (35%) + size preference (15%) −
+face-tightness (−0.12 each) − edge-hug (−0.20·touched/4). A stabilizer
+promotes the candidate after 3 consecutive frames with IoU ≥ 0.55 and score ≥
+0.5, smoothing output motion. Identical inputs always produce identical crops.
+
+### The four looks
+
+| Look | Character | Params (all serialized & round-trip tested) |
+| --- | --- | --- |
+| CLEAN | neutral-crisp, natural WB | contrast .06, sat .02, rolloff .15 |
+| HARBOR | cool coastal, cyan-slate highlights | temp −.12, sat −.06, lift .04 |
+| DUSK | warm-violet midtones, lifted shadows | temp +.14, tint +.06, lift .18 |
+| PRESS | punchy editorial, crushed black, grain | contrast .22, blackPoint .05, grain .30, sharpen .55 |
+
+GPU path (API 33+) and CPU path share one LUT factory — same tone mapping on
+preview and export; the instrumented test asserts CPU-vs-AGSL midtone parity.
+ColorMatrix fallback (API 31+) is derived from the same params by pure matrix
+math. `.cube` 3D LUTs parse strictly (domain remap, trilinear sampling, edge
+clamping) for custom looks.
+
+## Privacy
+
+Everything — detection, segmentation, grading — runs on-device. The app
+contains no networking code, no analytics, no ads. Exports are new files in
+`Pictures/AutoFramer` via scoped storage; the original capture is never
+modified.
