@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">AutoFramer</string>
+    <string name="cd_crop_box">Crop frame: drag to move, drag a corner to resize</string>
+</resources>
