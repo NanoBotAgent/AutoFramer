@@ -108,7 +108,7 @@ Lint issues found and fixed (each was a real code issue, not a suppression):
 "newer androidx version available" (versions deliberately pinned to a tested
 compatible set).
 
-## 4. Instrumented tests (`connectedDebugAndroidTest`) — not runnable in this sandbox; **10/10 PASSED on GitHub Actions CI (see §8)**
+## 4. Instrumented tests (`connectedDebugAndroidTest`) — not runnable in this sandbox; **99/100 PASSED + 1 API-gated skip on GitHub Actions CI (see §8/§9)**
 
 The sandbox has no emulator or device:
 
@@ -347,3 +347,129 @@ release `https://github.com/NanoBotAgent/AutoFramer/releases/tag/v1.0.0-build.2`
 - **Physical-camera zoom probing**: the emulator's virtual camera satisfies
   the alignment suites, but `CONTROL_ZOOM_RATIO_RANGE` behaviour of real
   sensors (focal-length fallback) remains device-only.
+
+## 9. Test battery expansion ×3.3 — new bugs caught, all green (2026-12-19)
+
+Request: "make the tests WAYYYYYY more thorough". The battery grew from
+101 test methods (88 JVM + 3 vision JVM + 10 instrumented) to **334**
+(231 core-testing + 3 vision JVM + 100 instrumented), everything run for
+real — JVM suites locally AND on GitHub's runners, instrumented suites on
+the official API 30 AOSP ATD emulator via KVM.
+
+### 9.1 Final ledger (CI run #5, commit `6a8efb7`)
+
+JVM (`:core:test :core-testing:test`, JUnit XML, 231 tests / 0 failures):
+
+| Suite (new in bold) | Tests | Failures |
+| --- | --- | --- |
+| CropRectPropertyTest (grid/property sweeps) | 14 | 0 |
+| CropScorerEdgeTest | 13 | 0 |
+| PresetParamsEdgeTest | 17 | 0 |
+| CameraStateMachineExhaustiveTest (full 7×15 matrix) | 9 | 0 |
+| CandidateStabilizerEdgeTest | 11 | 0 |
+| CubeLutEdgeTest | 12 | 0 |
+| ZoomLensEdgeTest | 12 | 0 |
+| CoordinateMapperEdgeTest | 10 | 0 |
+| PoolEdgeTest | 9 | 0 |
+| ColorMatrixMathEdgeTest | 8 | 0 |
+| GrainFieldTest | 8 | 0 |
+| FillCenterMapperEdgeTest | 8 | 0 |
+| ThrottlePolicyEdgeTest | 7 | 0 |
+| PresetLutFactoryTest | 7 | 0 |
+| LutPackingTest | 5 | 0 |
+| 13 pre-existing suites (unchanged) | 88 | 0 |
+| vision ImageProxyCloseTest | 3 | 0 |
+
+Instrumented (`:app:connectedDebugAndroidTest` on the emulator, JUnit XML
+from the `instrumented-reports` artifact, run #5): **100 tests — 99 pass,
+1 skip, 0 failures**:
+
+| Suite | Pass | Fail | Skip |
+| --- | --- | --- | --- |
+| ViewModelStateTest (FSM without camera hardware) | 13 | 0 | 0 |
+| BitmapPoolDeviceTest (reuse/erase/recycle/shutdown) | 10 | 0 | 0 |
+| FrameConverterDeviceTest (pixel-exact rotation matrix) | 10 | 0 | 0 |
+| ExporterDeviceTest (CPU export on device) | 12 | 0 | 0 |
+| PreviewGraderDeviceTest (matrix fallback rendering) | 8 | 0 | 0 |
+| CropOverlayHitTest (gesture hit classification) | 7 | 0 | 0 |
+| BitmapRoundTripTest (row-buffer regression battery) | 6 | 0 | 0 |
+| MediaPipeAnalyzerTest (REAL TFLite models from assets) | 6 | 0 | 0 |
+| RotationLeakTest | 6 | 0 | 0 |
+| StyleRenderTest | 5 | 0 | 1 |
+| ThrottledAnalyzerDeviceTest | 5 | 0 | 0 |
+| PipelineIntegrationTest (converter→scorer→stabilizer) | 4 | 0 | 0 |
+| CropOverlayAlignmentTest / PermissionsFlowTest | 5 | 0 | 0 |
+
+The single skip is `agslMatchesCpuToneMappingWithinTolerance`, gated by
+`Assume` on API 33+ (emulator is API 30) — a disclosed environment skip,
+not a silent pass. Evidence: run #4
+`https://github.com/NanoBotAgent/AutoFramer/actions/runs/50375277811`
+(9 instrumented failures — all diagnosed below), run #5
+`https://github.com/NanoBotAgent/AutoFramer/actions/runs/50377042156`
+(green); releases `v1.0.0-build.4` / `v1.0.0-build.5` (APK + SHA-256).
+
+### 9.2 New production bugs caught by designing the tests
+
+1. **`FrameConverter` drew EVERY rotated frame blank (90/180/270)** — the
+   normal portrait-phone path. `preRotate` turns about the origin and no
+   translate pulled the content back, so the rotated bitmap landed at
+   negative coordinates and `drawBitmap` painted nothing: on a real device,
+   live analysis would have seen nothing and auto-framing would never fire.
+   Fix: rotate → `postTranslate(uprightW, 0 | (w,h) | (0, h))`.
+2. **Android `Matrix` pre/post semantics misunderstood in the first fix** —
+   CI run #4 proved empirically that `preX` = the new op applies FIRST to
+   points (`M' = M * op`) and `postX` = LAST (`M' = op * M`); the first
+   attempt's `preTranslate` still produced blank frames on-device. Final
+   composite: `preRotate` → `postTranslate` → `postScale(mirror)` →
+   `postScale(scale)`, now verified pixel-exact against the
+   `CoordinateMapper` convention for all four rotations + mirror.
+3. **Mirrored+downscaled front-camera frames were shifted off-center** — the
+   old `preScale(mirror, pivot)` composed in SCALED space (pivot `w/2`
+   applied to an image spanning `w·scale`), partially pushing the mirrored
+   preview off-canvas. Fixed by the same reordering (mirror now pivots in
+   true upright space, scale applied last).
+4. **`BitmapPool.release` skipped byte accounting for externally-recycled
+   bitmaps** (stale entries inflated `bytesAllocated` forever) and could
+   pool a recycled bitmap. Fix: accounting first, then never re-pool a
+   recycled bitmap.
+5. **`FullResolutionExporter.sharpenRow` crashed on 1-px-wide images**
+   (`row[-1]`); guarded, regression-tested on device.
+
+### 9.3 Test-side corrections from CI run #4 (honest list)
+
+Nine instrumented failures in run #4 — every one was either a genuine
+product bug (§9.2.1–3) or a wrong test expectation, each corrected:
+
+- `differentSizesDoNotShare` asserted the wrong height (64 vs 32).
+- `trimFreesOnlyIdleBitmaps` didn't account for pooled reuse (the second
+  `acquire` returned the same instance; two must be acquired first).
+- `recycledBitmapReturnedToPoolNeverGetsServed` expected a queue-invariant
+  the pool does not implement (pooled-then-recycled bitmaps stay in the
+  free queue until shutdown); replaced with the real no-crash + shutdown
+  recovery guarantee.
+- `busyAnalyzerBlocksEvenWithZeroInterval` ignored that `analyzeIfAllowed`
+  ends its own slot in `finally`; busy backpressure is simulated by
+  claiming the slot manually.
+
+### 9.4 Newly documented product quirk (not fixed, quantified)
+
+**DUSK's red channel has a ≤ 0.006 non-monotone dip above x ≈ 0.88** (gray
+ramp: 0.9992 at 0.88 → 0.9937 at 1.0). Cause: the warm temperature gain
+clamps red at 1.0 while the saturation stage — coupled through the still
+rising green/blue luminance anchor — keeps shifting the blend, and the
+highlight knee pulls the mixture back slightly. Sub-1%, only near clipping,
+invisible in practice; asserted with a 0.01 tolerance in
+`PresetParamsEdgeTest.graySweepIsMonotoneForEveryPreset` rather than
+silently weakened. A strict fix would alter all four looks' appearance and
+is deliberately deferred.
+
+### Remaining honest gaps after §9
+
+- **AGSL GPU path (API 33+)**: unchanged — the CI emulator is API 30; the
+  AGSL `RuntimeShader` path itself still needs an API 33+ device (the
+  on-device suite currently proves the CPU/ColorMatrix fallback).
+- **Physical-camera zoom probing**: unchanged — real-sensor
+  `CONTROL_ZOOM_RATIO_RANGE` behaviour remains device-only.
+- **Converter rotation verified at analysis scale**: the pixel-exact
+  rotation tests run at ≤ 384 px (the analysis path); CameraX full-res
+  capture rotation is handled by EXIF, not this converter.

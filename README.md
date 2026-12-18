@@ -17,12 +17,11 @@ runners (which TEST_REPORT §8 documents run by run):
 
 | Check | Result |
 | --- | --- |
-| `./gradlew :core:test :core-testing:test` | **81/81 pass** (pure JVM) |
-| `./gradlew :vision:testDebugUnitTest` | **3/3 pass** (ImageProxy close guarantee) |
+| `./gradlew :core:test :core-testing:test` | **234/234 pass** (pure JVM — 231 `core-testing` + 3 vision) |
 | `./gradlew :app:assembleDebug` | **BUILD SUCCESSFUL** → `app-debug.apk` |
 | `./gradlew :app:assembleDebugAndroidTest` | **BUILD SUCCESSFUL** (instrumented tests compile) |
 | `./gradlew :app:lintDebug :grading:lintDebug :vision:lintDebug :camera:lintDebug` | **0 errors** |
-| `:app:connectedDebugAndroidTest` | **10/10 pass on GitHub Actions CI** — official Android emulator (API 30 AOSP ATD, KVM). The first real run caught two genuine bugs (a `getPixels`/`setPixels` row-overflow in the CPU export path and an install-flag assumption in the permissions test); both fixed in `13cea3a`, full run history in `TEST_REPORT.md` §8. |
+| `:app:connectedDebugAndroidTest` | **99/100 pass + 1 API-gated skip on GitHub Actions CI** — official Android emulator (API 30 AOSP ATD, KVM). CI history caught real bugs each step: run #1 found a `getPixels`/`setPixels` row-overflow and an install-flag assumption (fixed `13cea3a`); the expanded battery (run #4) found that every rotated analysis frame was drawn blank — the normal portrait-phone path — plus a shifted mirrored preview, a pool accounting leak, and a 1-px export crash (all fixed `6a8efb7`). Full run history in `TEST_REPORT.md` §8/§9. |
 
 Full details, exact commands, and the honest gap list: **[TEST_REPORT.md](TEST_REPORT.md)**.
 
@@ -63,18 +62,21 @@ automatically re-commits a restored binary if one ever goes missing.
 | Job | What it does |
 | --- | --- |
 | `test` | Every JVM unit test (`:core`, `:core-testing`, plus `testDebugUnitTest` of every Android module) and Android Lint on all modules |
-| `instrumented` | `:app:connectedDebugAndroidTest` on the **official Android emulator** (API 30 AOSP ATD image, KVM-accelerated): permissions flow, crop-overlay alignment, style render, rotation leak |
+| `instrumented` | `:app:connectedDebugAndroidTest` on the **official Android emulator** (API 30 AOSP ATD image, KVM-accelerated): 100 tests across 15 suites — ViewModel FSM, bitmap-pool lifecycle, pixel-exact frame-converter rotations, full-res exporter, MediaPipe detector contract on the real TFLite models, MediaStore round trip, pipeline integration, overlay hit-testing, style rendering, leaks, permissions |
 | `release` | Builds `AutoFramer-debug.apk`, uploads it as a workflow artifact, and publishes it as a GitHub Release (`v1.0.0-build.N`) with a SHA-256 checksum |
 
 The `instrumented` job is the same battery that could not run in the original
 verification sandbox (no `/dev/kvm` — see `TEST_REPORT.md` §7); on GitHub's
-KVM runners it executes for real. Its first-ever run (CI #1) caught two genuine
-bugs — a `getPixels`/`setPixels` row-overflow in the CPU export path and an
-install-flag assumption in the permissions test — both fixed in commit
-`13cea3a`; since CI run #2 the job is **green 10/10** (full history in
-`TEST_REPORT.md` §8). Every push to `main` also publishes the APK as a release
-(`v1.0.0-build.N`, with SHA-256), e.g.
-[v1.0.0-build.2](https://github.com/NanoBotAgent/AutoFramer/releases/tag/v1.0.0-build.2).
+KVM runners it executes for real. Every expansion of the battery has caught
+real bugs: CI #1 found a `getPixels`/`setPixels` row-overflow and an
+install-flag assumption (fixed `13cea3a`); the 10×-expanded battery (CI #4)
+found that **every rotated analysis frame was drawn blank** — the normal
+portrait-phone path — plus a shifted mirrored preview, a pool byte-accounting
+leak, and a 1-px-wide export crash (all fixed `6a8efb7`). Since CI run #5 the
+job is **green: 99 pass, 1 disclosed API-33-gated skip, 0 failures** (full
+history in `TEST_REPORT.md` §8/§9). Every push to `main` also publishes the
+APK as a release (`v1.0.0-build.N`, with SHA-256), e.g.
+[v1.0.0-build.5](https://github.com/NanoBotAgent/AutoFramer/releases/tag/v1.0.0-build.5).
 
 `TEST_REPORT.md` §7 remains as the honest record of how far the sandbox's
 software-only emulator got (kernel boot, `sys.boot_completed`) and exactly why
