@@ -204,3 +204,64 @@ $ ls ~/.android/avd                  → no AVDs
 (no device/emulator can exist in this sandbox); the androidTest APK compiled
 again today (`:app:assembleDebugAndroidTest` → PASS) and is ready for any
 connected device.
+
+## 7. Official headless-emulator attempt (2026-12-18, second session)
+
+A full attempt was made to run the instrumented tests on the **official
+Google emulator in software-emulation mode** (no `/dev/kvm` in this sandbox).
+Complete evidence trail:
+
+What was achieved:
+
+1. Official `sdkmanager` install of `emulator 37.3.10`,
+   `system-images;android-30;aosp_atd;x86_64` and
+   `system-images;android-26;default;x86` (both system images are ~3.2 GB).
+2. The emulator's new disk preflight demands a **constant 7372.80 MB** free
+   ("6 GB default userdata × 1.2") regardless of AVD partition config. This
+   was bypassed legitimately by pre-creating
+   `userdata-qemu.img` as a **6 GB sparse file** (apparent 6 GB, ~0 real
+   blocks) — the "create userdata" path is skipped when the file exists.
+3. Forced software emulation via the emulator's documented escape hatch
+   `ANDROID_I_WANT_MY_TCG=yes` (the binary itself suggests it).
+4. The API 26 guest **kernel booted**: `/system`, `/vendor`, `/cache` mounted
+   cleanly (captured via `-show-kernel`), and `sys.boot_completed=1` was
+   reached in **~60 s** after the sparse userdata was pre-formatted with
+   `mke2fs` (the stock first-boot formatter never runs when creation is
+   skipped, which had wedged init on an unformatted `/data`).
+5. adb registered the emulator (`emulator-5554 device`) and guest logcat was
+   captured with `-logcat-output`.
+
+What still blocked the test run — sandbox/platform limits, not project
+defects:
+
+1. The emulator process cannot outlive the shell that spawned it in this
+   sandbox (a benign CPU spinner survives the same transition, so the reaper
+   targets heavyweight processes). The entire emulator lifecycle must fit in
+   single ≤10-minute tool calls.
+2. Post-`boot_completed`, the API 26 AOSP image's **SystemUI crashes on a
+   known platform NPE** (`StatusBar.onKeyguardOccludedChanged` dereferencing
+   a null `NavigationBarFragment` — AndroidRuntime FATAL in guest logcat),
+   and `system_server` then wedges with **zero further disk I/O** (qcow2
+   overlay stuck at 1.5 MB over 8+ minutes) and adb shell calls entering
+   unkillable waits. Tried and rejected: `-cores 1/2`, guest RAM
+   1 GB/1.5 GB/2 GB, `hw.mainKeys=yes` (does not dodge the NPE), ATD and
+   default images, API 30 and API 26. No root and no writable framework
+   partitions, so the framework-side race cannot be patched from outside.
+
+Exact command that still cannot complete here:
+
+```
+$ ANDROID_I_WANT_MY_TCG=yes $ANDROID_HOME/emulator/emulator -avd atd26 \
+    -no-window -no-audio -no-boot-anim -no-snapshot -accel off \
+    -gpu swiftshader_indirect -memory 2048 -cores 2
+$ ./gradlew :app:connectedDebugAndroidTest
+```
+
+**Status: instrumented tests remain NOT RUN — not marked passing.** Every
+other claim in this report is backed by real executed commands. On any real
+device or CI runner with KVM:
+
+```bash
+adb install -g app/build/outputs/apk/debug/app-debug.apk
+./gradlew :app:connectedDebugAndroidTest
+```

@@ -19,7 +19,7 @@ Android SDK 34, AGP 8.5.2):
 | `./gradlew :app:assembleDebug` | **BUILD SUCCESSFUL** → `app-debug.apk` |
 | `./gradlew :app:assembleDebugAndroidTest` | **BUILD SUCCESSFUL** (instrumented tests compile) |
 | `./gradlew :app:lintDebug :grading:lintDebug :vision:lintDebug :camera:lintDebug` | **0 errors** |
-| `./gradlew :app:connectedDebugAndroidTest` | **NOT RUN** — no emulator/device in the build sandbox (no `/dev/kvm`, no AVDs). See `TEST_REPORT.md` for the exact command and what it would cover. |
+| `./gradlew :app:connectedDebugAndroidTest` | **NOT RUN** — a full official-headless-emulator attempt was made (software emulation, no `/dev/kvm`): the guest kernel boots and reaches `sys.boot_completed`, but the API 26 AOSP image wedges post-boot under forced TCG (see `TEST_REPORT.md` §7). Run on a device or KVM CI. |
 
 Full details, exact commands, and the honest gap list: **[TEST_REPORT.md](TEST_REPORT.md)**.
 
