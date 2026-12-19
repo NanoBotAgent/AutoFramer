@@ -363,7 +363,12 @@ class AutoFramerViewModel : ViewModel() {
         if (!s.manualZoom && s.zoomMax > 1f && crop != CropRect.FULL) {
             val lens = cam.lens
             if (lens != null) {
-                val target = ZoomMath.zoomForCrop(crop.minSpan, lens.zoomMin, lens.zoomMax)
+                // The zoom window is a square of span 1/z: to cover the crop in
+                // BOTH dimensions it must be sized by the crop's LONGEST span.
+                // Using the min span would clip the crop's long side (a real
+                // bug the emulator's portrait capture caught in run 7).
+                val span = maxOf(crop.width, crop.height)
+                val target = ZoomMath.zoomForCrop(span, lens.zoomMin, lens.zoomMax)
                 val winC = ZoomMath.windowCenter(crop.centerX, crop.centerY, target)
                 cam.setZoomRatio(target)
                 pendingZoom = LensSelector.clampRatio(target, lens)

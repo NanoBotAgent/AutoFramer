@@ -159,22 +159,51 @@ class ZoomCropMapperTest {
 
     @Test
     fun endToEndMapperMatchesTheZoomMathPipeline() {
-        // The exact ViewModel path: locked crop → zoom target → clamped ratio →
-        // window center → capture-space crop → pixels.
-        val crop = CropRect(0.05f, 0.25f, 0.45f, 0.75f)
+        // The exact ViewModel path: locked crop → zoom target (LONGEST span —
+        // a square window must cover the crop in BOTH dimensions) → clamped
+        // ratio → window center → capture-space crop → pixels.
+        val crop = CropRect(0.05f, 0.25f, 0.45f, 0.75f) // 0.4 wide, 0.5 tall
         val lensMin = 1f
         val lensMax = 3f
-        val z = ZoomMath.zoomForCrop(crop.minSpan, lensMin, lensMax)
+        val z = ZoomMath.zoomForCrop(maxOf(crop.width, crop.height), lensMin, lensMax)
+        assertEquals(2f, z, 1e-4f, "longest span 0.5 → z = 2.0")
         val (cx, cy) = ZoomMath.windowCenter(crop.centerX, crop.centerY, z)
         val mapped = ZoomCropMapper.cropInWindow(crop, z, cx, cy)
         val px = mapped?.let { ZoomCropMapper.toPixels(it, 4000, 3000) }
         px?.let {
-            // The captured region must be at least as large as the crop (can be
-            // larger when zoom clamps below the requested ratio) and never
-            // exceed the bitmap.
+            // No clipping in the long dimension: the crop's height fills the
+            // window exactly; the width keeps margins inside the capture.
+            assertEquals(1f, mapped.height, 2e-3f, "longest dimension must fill exactly")
+            assertEquals(0.8f, mapped.width, 2e-3f, "short dimension scales by the window")
             assertTrue(it.width >= (crop.width * 4000).toInt() - 4)
             assertTrue(it.width <= 4000)
             assertTrue(it.height <= 3000)
         } ?: error("pipeline must produce a usable pixel rect")
+    }
+
+    @Test
+    fun minSpanZoomWouldClipTheLongDimensionRegression() {
+        // Regression for the run-7 discovery: sizing the zoom by the crop's
+        // MIN span (the old behavior) yields a window smaller than the crop's
+        // long side, so the projected crop overflows the capture and gets
+        // clipped. With the corrected max-span zoom the projection stays
+        // inside the frame.
+        val crop = CropRect(0.3f, 0.05f, 0.7f, 0.95f) // 0.4 wide, 0.9 tall
+        val zBad = ZoomMath.zoomForCrop(crop.minSpan, 1f, 8f) // 2.5 — the old bug
+        val (cxBad, cyBad) = ZoomMath.windowCenter(crop.centerX, crop.centerY, zBad)
+        val bad = ZoomCropMapper.cropInWindow(crop, zBad, cxBad, cyBad)
+        val badBottom = bad?.bottom ?: error("min-span projection must still map")
+        assertEquals(1f, badBottom, 2e-3f)
+        assertTrue(badBottom < (crop.height * zBad),
+            "the min-span window clips the crop's long side: projected height " +
+                "${bad?.height} < ${crop.height * zBad}")
+
+        val zGood = ZoomMath.zoomForCrop(maxOf(crop.width, crop.height), 1f, 8f)
+        val (cx, cy) = ZoomMath.windowCenter(crop.centerX, crop.centerY, zGood)
+        val good = ZoomCropMapper.cropInWindow(crop, zGood, cx, cy)
+        good?.let {
+            assertTrue(it.height <= 1f + 1e-3f && it.top >= -1e-3f,
+                "max-span zoom must fit the whole crop: $it")
+        } ?: error("max-span zoom must map the crop")
     }
 }

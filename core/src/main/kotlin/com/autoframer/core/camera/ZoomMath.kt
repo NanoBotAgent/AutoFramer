@@ -38,12 +38,14 @@ object ZoomMath {
 
     /**
      * Zoom ratio that makes a locked crop fill the viewfinder: the visible
-     * window at zoom z spans 1/z of the frame, so z = 1/max(cropSpan), clamped
-     * to the probed range.
+     * window at zoom z is a square spanning 1/z of the frame, so z = 1/span
+     * where [span] must be the crop's LONGEST side — a square window can only
+     * ever cover a crop whose both dimensions are <= 1/z. Clamped to the
+     * probed range.
      */
-    fun zoomForCrop(cropSpan: Float, minZoom: Float, maxZoom: Float): Float {
-        require(cropSpan > 0f) { "crop span must be positive" }
-        val z = 1f / cropSpan
+    fun zoomForCrop(span: Float, minZoom: Float, maxZoom: Float): Float {
+        require(span > 0f) { "crop span must be positive" }
+        val z = 1f / span
         return z.coerceIn(minZoom.coerceAtLeast(1e-3f), maxZoom)
     }
 

@@ -140,9 +140,18 @@ class CaptureQualityDeviceTest {
             )
             val graded = viewModel.ui.value.gradedPreview
             assertNotNull(graded)
-            // The crop is aspect-locked; the delivered photo must reflect that.
+            // The test crop is square in NORMALIZED coordinates, so the
+            // delivered photo's PIXEL aspect = 1.0 × (capture bitmap aspect).
+            // The capture shares the analysis frame's aspect (same sensor
+            // stream) — on the emulator that is the upright portrait aspect
+            // (run 7 taught us: the ATD camera is landscape-native, rotated
+            // upright, so frameSize is e.g. 480x640 → 0.75).
+            val frame = viewModel.ui.value.frameSize
+            assertNotNull(frame, "analysis frame size must be known after capture")
+            val expectedAspect = frame.first.toFloat() / frame.second.toFloat()
             val aspect = graded.width.toFloat() / graded.height.toFloat()
-            assertTrue(aspect in 1.0f..1.8f, "aspect-locked crop must survive the pipeline: $aspect")
+            assertEquals(expectedAspect, aspect, 0.15f,
+                "square normalized crop must inherit the capture aspect: got $aspect, frame $expectedAspect")
             if (zmax > 1.2f) {
                 // With real zoom available the auto path stays in AUTO mode.
                 assertFalse(viewModel.ui.value.manualZoom)
