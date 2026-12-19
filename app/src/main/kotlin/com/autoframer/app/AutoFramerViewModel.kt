@@ -417,7 +417,11 @@ class AutoFramerViewModel : ViewModel() {
             capturedSource = bmp
             val t = CameraStateMachine.transition(_ui.value.state, Event.Captured)
             if (!t.accepted) return@withContext failCapture("state rejected capture")
-            _ui.update { it.copy(state = t.to) }
+            // Validate the CAPTURING→GRADING transition, but publish GRADING
+            // only together with the graded bitmap (gradeCaptured does both
+            // atomically). Publishing earlier would let the UI enter GRADING
+            // while gradedPreview is still null — a real bug the emulator
+            // tests caught.
             gradeCaptured(bmp, look)
         } catch (t: Throwable) {
             Log.w(TAG, "capture processing failed", t)

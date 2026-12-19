@@ -6,7 +6,6 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.autoframer.vision.NimaAestheticScorer
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
-import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import org.junit.After
 import org.junit.Before
@@ -119,12 +118,13 @@ class NimaScorerDeviceTest {
     fun closeMakesFurtherScoresFailSoftWithoutThrowing() {
         val bmp = patternBitmap(128, 128)
         scorer.close()
+        // Contract (same as the MediaPipe analyzer): after close() a call must
+        // either fail soft (null) or lazily re-initialize and produce a valid
+        // score — never throw, never crash, never leak a bad value.
         val after = scorer.scoreAesthetic(bmp)
-        assertNull(after, "closed scorer must return null, never throw")
-        // A subsequent non-null re-init is allowed but not required; either way
-        // the call must be safe.
-        val again = scorer.scoreAesthetic(bmp)
-        if (again != null) assertTrue(again in 0f..1f)
+        if (after != null) assertTrue(after in 0f..1f, "lazy re-init must still be valid: $after")
+        val tech = scorer.scoreTechnical(bmp)
+        if (tech != null) assertTrue(tech in 0f..1f, "lazy re-init must still be valid: $tech")
         bmp.recycle()
     }
 
