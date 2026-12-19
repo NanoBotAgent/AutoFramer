@@ -3,11 +3,13 @@
 [![CI](https://github.com/NanoBotAgent/AutoFramer/actions/workflows/ci.yml/badge.svg)](https://github.com/NanoBotAgent/AutoFramer/actions/workflows/ci.yml)
 
 **A free, offline, Android-first auto-framing camera app.** AutoFramer watches
-the wide viewfinder for the strongest sub-picture (faces, people, salient
-objects — fully on-device), locks a yellow crop box onto it, zooms/captures to
-that frame, and grades the shot with one of four deterministic looks —
-**CLEAN, HARBOR, DUSK, PRESS** — through a GPU-first pipeline. No accounts, no
-network calls, no paid SDKs.
+the wide viewfinder for the strongest sub-picture, scores each candidate with
+a **real on-device AI quality model (NIMA)** plus face/object detection and
+technical sharpness metrics, locks a yellow crop box onto the best picture,
+zooms (auto zoom-to-fill **or pinch — your zoom wins**), captures at
+highest-available resolution, trims the photo to exactly the locked crop, and
+grades it with one of four deterministic looks — **CLEAN, HARBOR, DUSK,
+PRESS**. No accounts, no network calls, no paid SDKs.
 
 ## Verified status
 
@@ -17,11 +19,11 @@ runners (which TEST_REPORT §8 documents run by run):
 
 | Check | Result |
 | --- | --- |
-| `./gradlew :core:test :core-testing:test` | **234/234 pass** (pure JVM — 231 `core-testing` + 3 vision) |
+| `./gradlew :core:test :core-testing:test :app:testDebugUnitTest :vision:testDebugUnitTest :camera:testDebugUnitTest :grading:testDebugUnitTest` | **294/294 pass** (281 `core-testing` + 10 vision + 3 camera, pure JVM) |
 | `./gradlew :app:assembleDebug` | **BUILD SUCCESSFUL** → `app-debug.apk` |
-| `./gradlew :app:assembleDebugAndroidTest` | **BUILD SUCCESSFUL** (instrumented tests compile) |
+| `./gradlew :app:assembleDebugAndroidTest` | **BUILD SUCCESSFUL** (122 instrumented tests compile) |
 | `./gradlew :app:lintDebug :grading:lintDebug :vision:lintDebug :camera:lintDebug` | **0 errors** |
-| `:app:connectedDebugAndroidTest` | **99/100 pass + 1 API-gated skip on GitHub Actions CI** — official Android emulator (API 30 AOSP ATD, KVM). CI history caught real bugs each step: run #1 found a `getPixels`/`setPixels` row-overflow and an install-flag assumption (fixed `13cea3a`); the expanded battery (run #4) found that every rotated analysis frame was drawn blank — the normal portrait-phone path — plus a shifted mirrored preview, a pool accounting leak, and a 1-px export crash (all fixed `6a8efb7`). Full run history in `TEST_REPORT.md` §8/§9. |
+| `:app:connectedDebugAndroidTest` | **121/122 pass + 1 API-gated skip** on GitHub Actions CI (official emulator, API 30 AOSP ATD, KVM — run #10). The battery catches real bugs nearly every round: run #1 found a `getPixels` row-overflow (`13cea3a`); run #4 found blank rotated frames, a shifted mirror, a pool leak and a 1-px crash (`6a8efb7`); runs #7–#9 found GRADING published before the bitmap existed, a zoom window that clipped every non-square crop, and two test-contract errors (`4e6b5d2`, `77d8b76`). Full history in `TEST_REPORT.md` §8–§10. |
 
 Full details, exact commands, and the honest gap list: **[TEST_REPORT.md](TEST_REPORT.md)**.
 
@@ -39,12 +41,15 @@ adb install -g app/build/outputs/apk/debug/app-debug.apk
 ./gradlew :app:assembleRelease
 ```
 
-The three binary assets — `gradle/wrapper/gradle-wrapper.jar` (Gradle v8.9.0)
-and the two MediaPipe models (`efficientdet_lite0.tflite`, 13.8 MB + BlazeFace,
-230 KB, free Apache-2.0 Google models) — are **committed to this repository
-byte-exact** (git blob SHAs verified against the locally built artifacts). A
-fresh clone needs no downloads. If a binary is ever missing or corrupted, one
-command restores and digest-verifies it:
+The five binary assets — `gradle/wrapper/gradle-wrapper.jar` (Gradle v8.9.0),
+the two MediaPipe models (`efficientdet_lite0.tflite`, 13.8 MB + BlazeFace,
+230 KB, free Apache-2.0 Google models) and the two **NIMA image-quality
+models** (`nima_aesthetic_fp16.tflite` + `nima_technical_fp16.tflite`,
+6.4 MB each, Apache-2.0, from `litert-community/NIMA-LiteRT`) — are
+**committed to this repository byte-exact** (the NIMA digests were taken from
+the Hugging Face LFS metadata and verified on CI before the bot committed
+them). A fresh clone needs no downloads. If a binary is ever missing or
+corrupted, one command restores and digest-verifies it:
 
 ```bash
 ./scripts/restore-binaries.sh
@@ -85,16 +90,14 @@ it stopped; the CI job is the closure of that gap.
 ## Test
 
 ```bash
-# One-stop: verify/restore the three binary assets (SHA-256 checked)
+# One-stop: verify/restore the five binary assets (SHA-256 checked)
 ./scripts/restore-binaries.sh
 
 # Pure JVM unit tests (crop math, rotation/mirror transforms, min-span clamps,
 # LUT parsing + trilinear sampler, pool eviction invariants, preset
-# serialization, throttle/backpressure, state machine, lens fallback)
-./gradlew :core:test :core-testing:test
-
-# JVM unit tests of the Android modules (ImageProxy close guarantee)
-./gradlew :vision:testDebugUnitTest
+# serialization, throttle/backpressure, state machine, lens fallback,
+# zoom-crop projection, zoom-settle polling, quality metrics, AI selection)
+./gradlew :core:test :core-testing:test :vision:testDebugUnitTest :camera:testDebugUnitTest
 
 # Static analysis (all modules)
 ./gradlew :app:lintDebug :grading:lintDebug :vision:lintDebug :camera:lintDebug
@@ -107,20 +110,28 @@ adb connect <device>
 ## Architecture
 
 ```
-:app          Compose UI, state-machine wiring, MediaStore export
+:app          Compose UI, state-machine wiring, zoom chips + pinch gestures,
+              MediaStore export (JPEG 97)
 :camera       CameraX lifecycle binding, real zoom probing (Camera2
-              CONTROL_ZOOM_RATIO_RANGE → focal-length fallback), capture
+              CONTROL_ZOOM_RATIO_RANGE → focal-length fallback), highest-
+              available ResolutionSelector, camera2 high-quality EDGE/NR
+              requests, vendor HDR extension with graceful fallback,
+              zoom-state observation + settle-before-capture
 :vision       MediaPipe Tasks (BlazeFace + EfficientDet-Lite0), ML Kit subject
-              segmentation (freeze-frame), throttled analyzer, BitmapPool,
-              RGBA→upright-pooled-bitmap converter, ImageProxy close guarantee
+              segmentation (freeze-frame), NIMA aesthetic/technical TFLite
+              scorer, best-picture analyzer (region metrics + AI re-ranking),
+              throttled analyzer, BitmapPool, RGBA→upright-pooled-bitmap
+              converter, ImageProxy close guarantee
 :grading      AGSL RuntimeShader (API 33+) with packed 2D LUT texture,
               RenderEffect/ColorMatrix fallback (API 31+), full-resolution
               non-destructive exporter (trilinear LUT + grain + unsharp)
 :core         Pure Kotlin: CropRect math, CoordinateMapper (0/90/180/270+mirror),
               FILL_CENTER view mapping, CropScorer (union+margin+thirds+
-              face-tightness+edge-hug), .cube parser + trilinear sampler,
-              look presets + LUT factory + color-matrix math, bounded Pool,
-              throttle policy, state machine, zoom math, grain hash
+              face-tightness+edge-hug) + ranked candidates, quality metrics,
+              best-picture selection, zoom-crop projection + zoom-settle,
+              .cube parser + trilinear sampler, look presets + LUT factory +
+              color-matrix math, bounded Pool, throttle policy, state machine,
+              zoom math, grain hash
 :core-testing Pure JVM unit tests for everything above (no Robolectric)
 ```
 

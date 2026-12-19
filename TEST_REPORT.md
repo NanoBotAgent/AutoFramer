@@ -473,3 +473,129 @@ is deliberately deferred.
 - **Converter rotation verified at analysis scale**: the pixel-exact
   rotation tests run at ≤ 384 px (the analysis path); CameraX full-res
   capture rotation is handled by EXIF, not this converter.
+
+---
+
+## 10. AI best-picture detection (NIMA), real zoom, max-quality capture (2026-12-19, runs #7–#10)
+
+The user asked for three upgrades: **"make sure it actually detects the best
+picture in frame"**, **"make sure I can zoom"**, and **"make sure it uses the
+highest quality possible, the quality looks like shit compared to the official
+camera app — you may search how to do this online"**. Implementation commits:
+`27aaa9a` (feature work) → `4e6b5d2`, `77d8b76`, `7b1b8f6` (emulator-caught fixes).
+
+### 10.1 What was built (research-backed)
+
+**Detection — "best picture in frame" via a real local AI model.**
+- `CropScorer.rankedCrops` exposes the full ranked candidate set (union crop +
+  one face-anchored crop per face, scored and sorted).
+- `core/quality/FrameQualityMetrics`: pure, JVM-tested technical metrics
+  (Laplacian sharpness, clipped-highlight/shadow exposure, RMS contrast,
+  Hasler-Süsstrunk colorfulness) computed on stride-sampled region pixels.
+- `vision/NimaAestheticScorer`: **NIMA aesthetic + technical** — two bundled
+  TensorFlow-Lite fp16 MobileNet models from `litert-community/NIMA-LiteRT`
+  (Apache-2.0), run 100% on-device through the TFLite interpreter
+  (224×224 input, [-1,1] normalization, 10-bin output → 1..10 mean score).
+  No network, no keys, no Play Services. Bundled via
+  `scripts/restore-binaries.sh` / `fetch_models.sh` with SHA-256 digests taken
+  from the Hugging Face LFS metadata
+  (`a5051a…b9320` aesthetic, `34fe24…81f0fa` technical) and byte-verified:
+  the restore workflow downloaded them on GitHub's runners, digests matched,
+  and the bot committed them (`9f6f1f1`).
+- `core/quality/BestPictureSelector` fuses the signals:
+  0.45·compositional + 0.35·aesthetic + 0.20·region-sharpness (weights shift
+  to 0.55/0.45 when the model is unavailable), missing NIMA scores imputed
+  with the available mean, and an incumbent bonus (+0.06) so the yellow box
+  never flickers between near-equal candidates.
+- `vision/BestPictureAnalyzer` glues it together on the analysis bitmap —
+  runs only on stabilization events (≤3 candidates), never per frame.
+
+**Zoom — "make sure I can zoom".**
+- Compose UI: pinch-to-zoom anywhere on the viewfinder, double-tap to reset,
+  and a chip row `AUTO | 1.0× | 2× | 3×` (quick jumps appear only within the
+  probed range). Manual mode pauses auto zoom-to-crop and survives retakes.
+- `CameraController` observes the camera's own `ZoomState` into `UiState`
+  (no hardcoded ratios anywhere), and `ZoomSettle` polls until the HAL has
+  actually applied the requested ratio before the shutter fires — a capture
+  fired early would photograph the old framing.
+- `core/camera/ZoomCropMapper`: projects the locked crop through the zoom
+  window into capture pixels, so when the lens cannot zoom far enough the
+  saved photo is trimmed to **exactly** the locked crop — nothing more.
+
+**Quality — "highest quality possible".**
+- `ImageCapture`: `CAPTURE_MODE_MAXIMIZE_QUALITY` + explicit JPEG quality 97 +
+  highest-available `ResolutionSelector` (bound 10000×10000,
+  `FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER` — the documented CameraX idiom).
+- Camera2 interop high-quality requests (`EDGE_MODE` / `NOISE_REDUCTION_MODE`
+  / `COLOR_CORRECTION_ABERRATION_MODE` = `HIGH_QUALITY`) applied whenever no
+  vendor extension is active — the biggest single lever separating third-party
+  apps from the stock camera on many devices.
+- **Vendor HDR extension** (`ExtensionsManager`, `ExtensionMode.HDR`) with
+  graceful fallback: probe → extended bind → on any failure rebind plainly and
+  report `hdrActive = false` (the AOSP emulator has no extensions, so CI
+  exercises the fallback path for real).
+- Full-res decode cap raised from ~13 MP to ~24 MP; MediaStore export JPEG
+  quality 92 → 97 (both pinned by unit tests).
+
+### 10.2 Bugs the expanded battery caught this round (all fixed with regression tests)
+
+1. **`GRADING` was published before the graded bitmap existed** (`4e6b5d2`).
+   `processCapture` validated the FSM transition and immediately published
+   `state = GRADING`, then ran the full-resolution CPU grading — a multi-second
+   window where the UI showed the grading screen with `gradedPreview == null`.
+   Caught by `CaptureQualityDeviceTest.fullShutterToGradingRoundTrip…` on the
+   emulator (run #7). Fix: state + bitmap are now published atomically by
+   `gradeCaptured`; the transition is validated, not published early.
+2. **Zoom window sized by the crop's MIN span clipped every non-square crop**
+   (`77d8b76`). A camera zoom window is a square of span 1/z; sizing it with
+   `crop.minSpan` made the window smaller than the crop's long side, so
+   zoom-to-fill cut off the crop vertically for every aspect-locked crop.
+   Caught via the emulator's upright portrait capture (aspect 0.75 ≠ the
+   assumed landscape) in runs #7–#8. Fix: zoom = 1/max(width, height);
+   `ZoomCropMapperTest.minSpanZoomWouldClipTheLongDimensionRegression` proves
+   the old path clips (projected height 2.25 → clamped 1.0) and the new path
+   fits exactly.
+3. **Mirrored crop projection swapped its own edges** (caught locally during
+   the JVM run, pre-push). Mapping `1 − u` per edge inverted left/right for
+   mirrored (front-camera) crops; the fix un-mirrors first (which swaps the
+   edges), then projects. Pinned by `mirroredCropFlipsXOnly` and the device
+   pixel test `mirroredProjectionStillLandsOnTheRightPixels`.
+4. **Frame-quality sharpness was normalized twice** (caught locally). The
+   Laplacian mean was divided by 255 although the luma grid is already 0..1 —
+   every sharpness score was crushed to ~0.02, making the discriminator
+   useless. Found by `FrameQualityMetricsTest` the moment real synthetic
+   scenes were used.
+
+### 10.3 CI run history (2026-12-19)
+
+| Run | Commit | Result | Instrumented artifact |
+| --- | --- | --- | --- |
+| #7 | `27aaa9a` | **failure** (instrumented) | 122 tests: 3 failures (GRADING-null ×2, NIMA close-contract), 1 skip |
+| #8 | `4e6b5d2` | **failure** (instrumented) | 122 tests: 1 failure (zoomed-capture aspect 0.75 vs assumed 1.0–1.8) |
+| #9 | `77d8b76` | **failure** (instrumented) | 122 tests: 1 failure (frameSize null — test locked before any analysis frame) |
+| #10 | `7b1b8f6` | **SUCCESS — all three jobs green** | **122 tests, 0 failures, 0 errors, 1 disclosed skip** |
+
+The one skip is the pre-existing API-33 gate
+(`StyleRenderTest.agslMatchesCpuToneMappingWithinTolerance` needs an API 33+
+GPU path; the CI emulator is API 30 ATD).
+
+### 10.4 Final verified state after §10
+
+| Battery | Count | Verified how |
+| --- | --- | --- |
+| JVM unit tests (`core-testing` + `vision` + `camera` JVM) | **294 tests, 0 failures** (281 + 10 + 3) | local Gradle, run after every fix |
+| Instrumented (official emulator, API 30 ATD) | **122 tests, 0 failures, 1 disclosed skip** | CI run #10 artifact JUnit XML, parsed per test |
+| Releases | `v1.0.0-build.7` … `build.10` with APK + SHA-256 | GitHub Releases API |
+
+### Remaining honest gaps after §10
+
+- **AGSL GPU path (API 33+)**: unchanged — still needs an API 33+ device.
+- **Physical-sensor zoom behaviour**: the emulator now exercises the whole
+  zoom path (probe → manual intents → ZoomState follow → settle → capture),
+  but real multi-lens `CONTROL_ZOOM_RATIO_RANGE` behaviour (logical-camera
+  hand-off, ultrawide transitions) remains device-only.
+- **NIMA semantics**: the on-device suite proves the models load, infer,
+  stay deterministic and normalized on the emulator; absolute aesthetic
+  verdicts on real photos are inherently subjective and not asserted.
+- **Vendor HDR/Night on real devices**: the fallback path is CI-proven; the
+  extended-capture path needs a device with OEM extension implementations.
