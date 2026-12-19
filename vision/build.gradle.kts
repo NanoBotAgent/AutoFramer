@@ -28,8 +28,11 @@ dependencies {
     // Free on-device inference (no network, no keys).
     implementation(libs.mediapipe.tasks.vision)
     implementation(libs.mlkit.subject.segmentation)
+    // Direct TFLite Interpreter for the bundled NIMA aesthetic/technical models.
+    implementation(libs.tensorflow.lite)
 
     testImplementation(libs.junit)
+    testImplementation(kotlin("test"))
 }
 
 tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {

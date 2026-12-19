@@ -18,7 +18,11 @@ kotlin {
 }
 
 dependencies {
+    // kotlinx-coroutines-core is a pure JVM library (no Android deps): ZoomSettle
+    // is a suspend-polling helper consumed by the camera layer.
+    implementation(libs.kotlinx.coroutines.core)
     testImplementation(kotlin("test"))
+    testImplementation(libs.kotlinx.coroutines.test)
 }
 
 tasks.withType<Test>().configureEach {

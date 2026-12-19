@@ -4,6 +4,8 @@ import androidx.activity.ComponentActivity
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,6 +33,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.unit.dp
@@ -40,10 +43,11 @@ import com.autoframer.app.AutoFramerViewModel
 import com.autoframer.app.ui.theme.CropYellow
 import com.autoframer.core.fsm.CameraState
 import com.autoframer.core.look.LookPreset
+import kotlin.math.abs
 
 /**
- * The whole camera UX: viewfinder + yellow crop overlay + state machine driven
- * controls + style sheet + grade/save flow.
+ * The whole camera UX: viewfinder + yellow crop overlay + zoom controls +
+ * state machine driven actions + style sheet + grade/save flow.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -84,31 +88,38 @@ fun CameraScreen(viewModel: AutoFramerViewModel, requestPermission: () -> Unit) 
         if (ui.state == CameraState.GRADING || ui.state == CameraState.SAVED) {
             ReviewContent(viewModel, ui)
         } else {
-            // --- viewfinder ---
-            androidx.compose.ui.viewinterop.AndroidView(
-                factory = { previewView },
-                modifier = Modifier.fillMaxSize(),
-            )
+            // --- viewfinder + gestures (pinch = manual zoom, double-tap = AUTO) ---
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .pointerInput(Unit) {
+                        detectTransformGestures { _, _, zoom, _ ->
+                            if (abs(zoom - 1f) > 0.01f) viewModel.onPinchZoom(zoom)
+                        }
+                    }
+                    .pointerInput(Unit) {
+                        detectTapGestures(onDoubleTap = { viewModel.onZoomAuto() })
+                    },
+            ) {
+                androidx.compose.ui.viewinterop.AndroidView(
+                    factory = { previewView },
+                    modifier = Modifier.fillMaxSize(),
+                )
 
-            // --- yellow crop overlay ---
-            CropOverlay(
-                rect = ui.candidate,
-                locked = ui.state == CameraState.LOCKED_CROP,
-                frameSize = ui.frameSize,
-                mirrored = ui.mirrored,
-                onAdjusted = viewModel::onUserAdjusted,
-                modifier = Modifier.fillMaxSize(),
-            )
+                // --- yellow crop overlay ---
+                CropOverlay(
+                    rect = ui.candidate,
+                    locked = ui.state == CameraState.LOCKED_CROP,
+                    frameSize = ui.frameSize,
+                    mirrored = ui.mirrored,
+                    onAdjusted = viewModel::onUserAdjusted,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
 
-            // --- status line ---
+            // --- status line (incl. AI pick score and quality badges) ---
             Text(
-                text = when {
-                    !ui.modelsAvailable -> "ML models missing — using fallback framing"
-                    ui.state == CameraState.SCANNING -> "Scanning…"
-                    ui.state == CameraState.CANDIDATE_READY -> "Candidate locked on subject — tap Lock to fix it"
-                    ui.state == CameraState.LOCKED_CROP -> "Crop locked — drag to adjust, shutter to capture"
-                    else -> "Point at a subject"
-                },
+                text = statusLine(ui),
                 color = Color.White,
                 modifier = Modifier
                     .align(Alignment.TopCenter)
@@ -126,6 +137,34 @@ fun CameraScreen(viewModel: AutoFramerViewModel, requestPermission: () -> Unit) 
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                // --- zoom row: AUTO (auto zoom-to-crop) + live ratio + quick jumps ---
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = !ui.manualZoom,
+                        onClick = viewModel::onZoomAuto,
+                        label = { Text("AUTO") },
+                    )
+                    FilterChip(
+                        selected = ui.manualZoom,
+                        onClick = { viewModel.onZoomTo(ui.zoomRatio) },
+                        label = { Text(String.format(java.util.Locale.US, "%.1f\u00d7", ui.zoomRatio)) },
+                    )
+                    if (ui.zoomMax >= 1.9f) {
+                        FilterChip(
+                            selected = false,
+                            onClick = { viewModel.onZoomTo(2f) },
+                            label = { Text("2\u00d7") },
+                        )
+                    }
+                    if (ui.zoomMax >= 2.9f) {
+                        FilterChip(
+                            selected = false,
+                            onClick = { viewModel.onZoomTo(3f) },
+                            label = { Text("3\u00d7") },
+                        )
+                    }
+                }
+
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     LookPreset.entries.forEach { preset ->
                         FilterChip(
@@ -194,6 +233,22 @@ fun CameraScreen(viewModel: AutoFramerViewModel, requestPermission: () -> Unit) 
             }
         }
     }
+}
+
+/** Status text: FSM guidance + AI pick score + active quality flags. */
+private fun statusLine(ui: AutoFramerViewModel.UiState): String {
+    val base = when {
+        !ui.modelsAvailable -> "ML models missing — using fallback framing"
+        ui.state == CameraState.SCANNING -> "Scanning\u2026"
+        ui.state == CameraState.CANDIDATE_READY -> "Candidate locked on subject — tap Lock to fix it"
+        ui.state == CameraState.LOCKED_CROP -> "Crop locked — drag to adjust, shutter to capture"
+        else -> "Point at a subject"
+    }
+    val ai = ui.aestheticScore?.let {
+        " | AI pick " + String.format(java.util.Locale.US, "%.1f", 1f + 9f * it) + "/10"
+    }
+    val hdr = if (ui.hdrActive) " | HDR" else ""
+    return base + (ai ?: "") + hdr
 }
 
 @Composable

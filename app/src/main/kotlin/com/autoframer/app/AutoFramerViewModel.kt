@@ -11,6 +11,9 @@ import androidx.lifecycle.viewModelScope
 import androidx.camera.view.PreviewView
 import com.autoframer.camera.CameraController
 import com.autoframer.vision.useFrame
+import com.autoframer.core.camera.LensSelector
+import com.autoframer.core.camera.ZoomCropMapper
+import com.autoframer.core.camera.ZoomMath
 import com.autoframer.core.fsm.CameraState
 import com.autoframer.core.fsm.CameraStateMachine
 import com.autoframer.core.fsm.CandidateStabilizer
@@ -26,11 +29,13 @@ import com.autoframer.grading.FullResolutionExporter
 import com.autoframer.grading.PreviewGrader
 import com.autoframer.vision.AnalysisFrame
 import com.autoframer.vision.BitmapPool
+import com.autoframer.vision.BestPictureAnalyzer
 import com.autoframer.vision.FrameConverter
 import com.autoframer.vision.MediaPipeFrameAnalyzer
 import com.autoframer.vision.ThrottledFrameAnalyzer
 import java.io.File
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -39,9 +44,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Orchestrates camera → throttled analysis → scoring → lock → capture → grade
- * → save. The frame pipeline runs on the dedicated analyzer executor; UI state
- * is a StateFlow. All bitmap churn flows through the bounded BitmapPool.
+ * Orchestrates camera → throttled analysis → scoring → AI best-picture
+ * re-ranking → lock → zoomed capture → crop → grade → save. The frame
+ * pipeline runs on the dedicated analyzer executor; UI state is a StateFlow.
+ * All bitmap churn flows through the bounded BitmapPool.
  */
 class AutoFramerViewModel : ViewModel() {
 
@@ -55,6 +61,16 @@ class AutoFramerViewModel : ViewModel() {
         val message: String? = null,
         val processing: Boolean = false,
         val modelsAvailable: Boolean = true,
+        // --- zoom ---
+        val zoomRatio: Float = 1f,
+        val zoomMin: Float = 1f,
+        val zoomMax: Float = 1f,
+        val manualZoom: Boolean = false,
+        // --- AI best-picture ---
+        val aestheticScore: Float? = null,
+        val technicalScore: Float? = null,
+        // --- capture quality ---
+        val hdrActive: Boolean = false,
     )
 
     private val _ui = MutableStateFlow(UiState())
@@ -63,15 +79,23 @@ class AutoFramerViewModel : ViewModel() {
     private var camera: CameraController? = null
     private var converter: FrameConverter? = null
     private var throttled: ThrottledFrameAnalyzer? = null
+    private var bestPicture: BestPictureAnalyzer? = null
     private val pool = BitmapPool()
     private val stabilizer = CandidateStabilizer()
 
     private var analysisEnabled = false
     private var analyzerExecutor: java.util.concurrent.Executor? = null
+    private var zoomCollectorJob: Job? = null
 
     private var capturedSource: Bitmap? = null
     private var capturedGraded: Bitmap? = null
     private var captureFile: File? = null
+
+    // Zoom actually applied for the in-flight capture (identity when manual
+    // zoom is on — then the crop coordinates already live in the zoomed FOV).
+    private var pendingZoom: Float = 1f
+    private var pendingWinCenter: Pair<Float, Float> = 0.5f to 0.5f
+    private var pendingCrop: CropRect? = null
 
     private var contextRef: Context? = null
     private var activityRef: androidx.activity.ComponentActivity? = null
@@ -79,6 +103,9 @@ class AutoFramerViewModel : ViewModel() {
     private var permissionGranted = false
 
     val isAgslPreview: Boolean get() = android.os.Build.VERSION.SDK_INT >= 33
+
+    /** Diagnostic hook (instrumented tests): camera bound and lens probed? */
+    val cameraReady: Boolean get() = camera?.lens != null
 
     /** Called by the UI as soon as the PreviewView exists in composition. */
     fun attach(activity: androidx.activity.ComponentActivity, previewView: PreviewView) {
@@ -107,6 +134,7 @@ class AutoFramerViewModel : ViewModel() {
             _ui.update { it.copy(modelsAvailable = modelsOk) }
             throttled = ThrottledFrameAnalyzer(analyzer)
             converter = FrameConverter(pool)
+            bestPicture = BestPictureAnalyzer(ctx)
             val executor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
                 Thread(r, "af-analysis").apply { priority = Thread.NORM_PRIORITY - 1 }
             }
@@ -123,7 +151,18 @@ class AutoFramerViewModel : ViewModel() {
         registerThermal(ctx)
         viewModelScope.launch {
             runCatching {
-                camera?.start(activity, previewView!!, frontFacing = false)
+                camera?.start(activity, previewView!!, frontFacing = false, hdrExtension = true)
+            }.onSuccess {
+                val lens = camera?.lens
+                _ui.update { s ->
+                    s.copy(
+                        message = s.message,
+                        zoomMin = lens?.zoomMin ?: 1f,
+                        zoomMax = lens?.zoomMax ?: 1f,
+                        hdrActive = camera?.hdrActive == true,
+                    )
+                }
+                observeZoom()
             }.onFailure {
                 Log.w(TAG, "camera start failed", it)
                 _ui.update { s -> s.copy(message = "Camera unavailable: ${it.message}") }
@@ -133,17 +172,36 @@ class AutoFramerViewModel : ViewModel() {
         applyPreviewGrading()
     }
 
+    private fun observeZoom() {
+        zoomCollectorJob?.cancel()
+        val cam = camera ?: return
+        zoomCollectorJob = viewModelScope.launch {
+            cam.zoomRatio.collect { ratio ->
+                _ui.update { it.copy(zoomRatio = ratio) }
+            }
+        }
+    }
+
     /** Set by the UI right before onForeground (PreviewView is created in composition). */
     var previewView: androidx.camera.view.PreviewView? = null
 
     fun onBackground() {
         analysisEnabled = false
+        zoomCollectorJob?.cancel()
+        zoomCollectorJob = null
         stabilizer.reset()
         unregisterThermal()
         camera?.stop()
         pool.shutdown()
         recycleCapture()
-        _ui.update { it.copy(candidate = null, state = CameraState.LIVE_PREVIEW) }
+        bestPicture?.close()
+        _ui.update {
+            it.copy(
+                candidate = null, state = CameraState.LIVE_PREVIEW,
+                manualZoom = false, aestheticScore = null, technicalScore = null,
+                hdrActive = false,
+            )
+        }
         // Camera restarts on next onForeground (ON_START via the screen).
     }
 
@@ -161,8 +219,25 @@ class AutoFramerViewModel : ViewModel() {
             try {
                 val result = th.analyzeIfAllowed(frame) ?: return@useFrame
                 val aspect = frame.bitmap.width.toFloat() / frame.bitmap.height
-                val scored = CropScorer.bestCrop(result.subjects, aspect)
-                val stable = scored?.let { stabilizer.onCandidate(it.rect, it.score) }
+                val ranked = CropScorer.rankedCrops(result.subjects, aspect)
+                val stable = ranked.firstOrNull()?.let { stabilizer.onCandidate(it.rect, it.score) }
+
+                // AI best-picture re-ranking: only on stabilization events (rare),
+                // never in manual zoom (crop coords already live in zoomed FOV).
+                var finalRect = stable
+                var aesthetic: Float? = null
+                var technical: Float? = null
+                val bp = bestPicture
+                if (stable != null && bp != null && !_ui.value.manualZoom) {
+                    runCatching { bp.rank(frame.bitmap, ranked.take(BEST_RANKED), stable) }
+                        .onSuccess { pick ->
+                            if (pick != null) {
+                                finalRect = pick.rect
+                                aesthetic = pick.aesthetic
+                                technical = pick.technical
+                            }
+                        }
+                }
 
                 _ui.update { s ->
                     val event = if (stable != null) {
@@ -176,14 +251,49 @@ class AutoFramerViewModel : ViewModel() {
                     val nextState = if (tr?.accepted == true) tr.to else s.state
                     s.copy(
                         state = nextState,
-                        candidate = stable ?: if (nextState == CameraState.LIVE_PREVIEW) null else s.candidate,
+                        candidate = finalRect ?: if (nextState == CameraState.LIVE_PREVIEW) null else s.candidate,
                         frameSize = frame.bitmap.width to frame.bitmap.height,
                         mirrored = mirrored,
+                        aestheticScore = aesthetic,
+                        technicalScore = technical,
                     )
                 }
             } finally {
                 conv.releaseFrame(frame)
             }
+        }
+    }
+
+    // ---- zoom intents ----
+
+    /** Pinch from the viewfinder: switches to manual zoom and multiplies. */
+    fun onPinchZoom(scaleFactor: Float) {
+        if (scaleFactor <= 0f || scaleFactor.isNaN()) return
+        enterManualZoom()
+        val s = _ui.value
+        val target = (s.zoomRatio * scaleFactor).coerceIn(
+            s.zoomMin.coerceAtMost(s.zoomMax),
+            s.zoomMax,
+        )
+        camera?.setZoomRatio(target)
+    }
+
+    /** Jump to a specific ratio (AUTO chip off, quick 1x/2x/3x chips). */
+    fun onZoomTo(ratio: Float) {
+        enterManualZoom()
+        camera?.setZoomRatio(ratio)
+    }
+
+    /** Back to AUTO: zoom resets to minimum, auto zoom-to-crop re-engages. */
+    fun onZoomAuto() {
+        _ui.update { it.copy(manualZoom = false) }
+        val lens = camera?.lens
+        if (lens != null) camera?.setZoomRatio(lens.zoomMin.coerceAtLeast(1f))
+    }
+
+    private fun enterManualZoom() {
+        if (!_ui.value.manualZoom) {
+            _ui.update { it.copy(manualZoom = true) }
         }
     }
 
@@ -242,11 +352,39 @@ class AutoFramerViewModel : ViewModel() {
             failCapture("camera not started")
             return
         }
-        // Zoom so the locked crop fills the frame (probed range, no hardcoding).
-        cam.setZoomWindow(crop.centerX, crop.centerY, crop.minSpan)
         val ctx = contextRef ?: return failCapture("no context")
         val file = MediaStoreSaver.tempCaptureFile(ctx)
         captureFile = file
+
+        // Zoom-to-fill BEFORE the capture, and wait for the HAL to actually
+        // apply it — a capture fired early would photograph the old framing.
+        // In manual zoom the crop coordinates already live in the zoomed FOV,
+        // so the capture mapping is the identity.
+        if (!s.manualZoom && s.zoomMax > 1f && crop != CropRect.FULL) {
+            val lens = cam.lens
+            if (lens != null) {
+                val target = ZoomMath.zoomForCrop(crop.minSpan, lens.zoomMin, lens.zoomMax)
+                val winC = ZoomMath.windowCenter(crop.centerX, crop.centerY, target)
+                cam.setZoomRatio(target)
+                pendingZoom = LensSelector.clampRatio(target, lens)
+                pendingWinCenter = winC
+                pendingCrop = crop
+                viewModelScope.launch {
+                    cam.awaitZoomSettle(pendingZoom)
+                    cam.capture(file) { saved ->
+                        if (saved == null) {
+                            failCapture("capture failed")
+                        } else {
+                            viewModelScope.launch { processCapture(saved, s.look) }
+                        }
+                    }
+                }
+                return
+            }
+        }
+        pendingZoom = 1f
+        pendingWinCenter = 0.5f to 0.5f
+        pendingCrop = crop
         cam.capture(file) { saved ->
             if (saved == null) {
                 failCapture("capture failed")
@@ -258,7 +396,24 @@ class AutoFramerViewModel : ViewModel() {
 
     private suspend fun processCapture(file: File, look: LookPreset) = withContext(Dispatchers.Default) {
         try {
-            val bmp = decodeUpright(file)
+            var bmp = decodeUpright(file)
+            // Deliver exactly the locked crop: project it through the zoom
+            // window that was active during the capture. When the camera could
+            // not zoom far enough (clamped zoom), this trims the overshoot.
+            val crop = pendingCrop
+            if (crop != null && crop != CropRect.FULL) {
+                val mapped = ZoomCropMapper.cropInWindow(
+                    crop, pendingZoom,
+                    pendingWinCenter.first, pendingWinCenter.second,
+                    mirrored = _ui.value.mirrored,
+                )?.let { ZoomCropMapper.toPixels(it, bmp.width, bmp.height) }
+                if (mapped != null && (mapped.width < bmp.width || mapped.height < bmp.height)) {
+                    val cropped = Bitmap.createBitmap(bmp, mapped.left, mapped.top, mapped.width, mapped.height)
+                    if (cropped !== bmp) bmp.recycle()
+                    bmp = cropped
+                }
+            }
+            pendingCrop = null
             capturedSource = bmp
             val t = CameraStateMachine.transition(_ui.value.state, Event.Captured)
             if (!t.accepted) return@withContext failCapture("state rejected capture")
@@ -313,7 +468,7 @@ class AutoFramerViewModel : ViewModel() {
         val t = CameraStateMachine.transition(_ui.value.state, Event.Reset)
         _ui.update { it.copy(state = if (t.accepted) t.to else it.state, gradedPreview = null, candidate = null) }
         stabilizer.reset()
-        camera?.setZoomRatio(1f)
+        if (!_ui.value.manualZoom) camera?.setZoomRatio(1f)
         analysisEnabled = CameraStateMachine.analysisActive(_ui.value.state)
     }
 
@@ -359,12 +514,14 @@ class AutoFramerViewModel : ViewModel() {
         }
     }
 
+    /**
+     * Downsample only beyond the memory-safety cap: everything up to
+     * [MAX_CAPTURE_PIXELS] decodes 1:1 so captures never lose real detail.
+     */
     private fun computeInSample(w: Int, h: Int): Int {
         var sample = 1
-        var longest = maxOf(w, h)
-        while (longest / 2 >= 2600 && sample < 8) { // cap ~13MP for memory safety
+        while (w.toLong() * h.toLong() / (sample.toLong() * sample) > MAX_CAPTURE_PIXELS && sample < 8) {
             sample *= 2
-            longest /= 2
         }
         return sample
     }
@@ -373,6 +530,10 @@ class AutoFramerViewModel : ViewModel() {
         val t = CameraStateMachine.transition(_ui.value.state, Event.CaptureFailed)
         _ui.update { it.copy(state = if (t.accepted) t.to else it.state, processing = false, message = reason) }
         captureFile?.delete()
+        pendingCrop = null
+        // A failed auto-zoomed capture must not leave the viewfinder zoomed in.
+        if (pendingZoom > 1.05f && !_ui.value.manualZoom) camera?.setZoomRatio(1f)
+        pendingZoom = 1f
     }
 
     private fun recycleCapture() {
@@ -426,9 +587,11 @@ class AutoFramerViewModel : ViewModel() {
 
     override fun onCleared() {
         analysisEnabled = false
+        zoomCollectorJob?.cancel()
         unregisterThermal()
         camera?.stop()
         throttled?.release()
+        bestPicture?.close()
         pool.shutdown()
         recycleCapture()
         super.onCleared()
@@ -436,5 +599,11 @@ class AutoFramerViewModel : ViewModel() {
 
     companion object {
         private const val TAG = "AFViewModel"
+
+        /** Candidates sent through AI re-ranking per stabilization event. */
+        const val BEST_RANKED = 3
+
+        /** Memory-safety cap on the decoded capture (pixels, ~24MP). */
+        const val MAX_CAPTURE_PIXELS = 24_000_000L
     }
 }

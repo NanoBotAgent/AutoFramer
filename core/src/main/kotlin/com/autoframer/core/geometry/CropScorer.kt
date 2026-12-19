@@ -26,9 +26,18 @@ object CropScorer {
     data class ScoredCrop(val rect: CropRect, val score: Float, val subjectCount: Int, val facesTight: Int)
 
     /** Returns null when there is no confident subject (caller stays in SCANNING). */
-    fun bestCrop(subjects: List<SubjectBox>, captureAspect: Float): ScoredCrop? {
+    fun bestCrop(subjects: List<SubjectBox>, captureAspect: Float): ScoredCrop? =
+        rankedCrops(subjects, captureAspect).firstOrNull()
+
+    /**
+     * All aspect-locked candidates (subject-union crop first, then one
+     * face-anchored crop per face) scored and sorted best-first. Powers the
+     * AI best-picture re-ranking: the caller can evaluate the top candidates
+     * with richer signals before committing to one.
+     */
+    fun rankedCrops(subjects: List<SubjectBox>, captureAspect: Float): List<ScoredCrop> {
         val confident = subjects.filter { it.confidence >= CONFIDENCE_MIN && it.rect.area > 0f }
-        if (confident.isEmpty()) return null
+        if (confident.isEmpty()) return emptyList()
 
         val faces = confident.filter { it.kind == Kind.FACE }
         val union = confident.map { it.rect }.reduce { a, b -> a.union(b) }
@@ -40,18 +49,10 @@ object CropScorer {
                 .withAspectAndMinSpan(captureAspect, MIN_SPAN)
         }
 
-        var best = candidates[0]
-        var bestScore = Float.NEGATIVE_INFINITY
-        var bestTight = 0
-        for (candidate in candidates) {
+        return candidates.map { candidate ->
             val (score, tight) = score(candidate, confident)
-            if (score > bestScore) {
-                bestScore = score
-                best = candidate
-                bestTight = tight
-            }
-        }
-        return ScoredCrop(best, bestScore.coerceIn(0f, 1f), confident.size, bestTight)
+            ScoredCrop(candidate, score.coerceIn(0f, 1f), confident.size, tight)
+        }.sortedByDescending { it.score }
     }
 
     /** Returns (score, tightFaceCount) for one candidate. */

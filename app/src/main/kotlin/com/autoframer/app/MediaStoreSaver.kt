@@ -17,6 +17,12 @@ import kotlinx.coroutines.withContext
  */
 object MediaStoreSaver {
 
+    /**
+     * High-quality JPEG encode for the graded export. Pinned by a unit test;
+     * the difference vs 92 is real detail retention after tone mapping.
+     */
+    const val JPEG_QUALITY = 97
+
     suspend fun save(context: Context, bitmap: Bitmap, lookId: String): Uri =
         withContext(Dispatchers.IO) {
             val name = "AF_${System.currentTimeMillis()}_$lookId.jpg"
@@ -31,7 +37,7 @@ object MediaStoreSaver {
                 ?: throw IllegalStateException("MediaStore insert rejected")
             try {
                 resolver.openOutputStream(uri)?.use { out ->
-                    if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)) {
+                    if (!bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)) {
                         throw IllegalStateException("JPEG encode failed")
                     }
                 } ?: throw IllegalStateException("output stream unavailable")

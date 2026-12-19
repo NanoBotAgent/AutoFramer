@@ -27,6 +27,12 @@ android {
         compose = true
     }
 
+    // TFLite models must stay uncompressed in the APK so the interpreter can
+    // memory-map them straight out of assets.
+    androidResources {
+        noCompress += "tflite"
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
