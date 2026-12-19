@@ -121,6 +121,17 @@ class CaptureQualityDeviceTest {
         try {
             val zmax = viewModel.ui.value.zoomMax
 
+            // The crop mapper's aspect reference comes from the analysis frame:
+            // wait until the live pipeline has delivered one before locking
+            // (analysis pauses in LOCKED_CROP, so it must happen now).
+            val frameDeadline = System.currentTimeMillis() + 10_000
+            while (System.currentTimeMillis() < frameDeadline &&
+                viewModel.ui.value.frameSize == null
+            ) {
+                Thread.sleep(200)
+            }
+            assertNotNull(viewModel.ui.value.frameSize, "at least one analysis frame must have flowed")
+
             // Lock a CENTER crop so the auto zoom-to-fill path runs, then shoot.
             viewModel.onLockToggle()
             viewModel.onUserAdjusted(CropRect(0.3f, 0.3f, 0.7f, 0.7f))
